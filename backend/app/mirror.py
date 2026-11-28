@@ -1345,7 +1345,10 @@ async def reconcile_mappings_prepass(db: Session, rule: MirrorRule, nodes: dict,
         try:
             _ghost_limit = max(0, int(runtime_config.get(db, "mirror_purge_ghost_dirs_max") or 50))
             if complete and _ghost_limit:
-                from .db import include_archived
+                # v2.1.68 修 bug：`include_archived` 定义在 models.py，不在 db.py。
+                # 原来写成 `from .db import ...` 每轮都 ImportError，被外层 except
+                # 吞成「不阻断同步」→ v2.1.67 声称的幽灵目录清理从未执行过。
+                from .models import include_archived
                 with include_archived():
                     _ghosts = db.execute(select(Resource.share_dir_id).where(
                         Resource.clean_state == "cleaned",

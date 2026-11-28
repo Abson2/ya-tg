@@ -323,7 +323,11 @@ def check_admin(
         if state == "ok":
             return
         raise HTTPException(401, _SESSION_EXPIRED_MSG if state == "expired" else "会话无效，请重新登录")
-    if x_admin_password != settings.admin_password:
+    # v2.1.68（等价安全加固）：改用恒定时间比较，消除按字节提前返回带来的
+    # 时序侧信道。与登录接口 admin_login 的口径一致；比较结果完全相同，
+    # 只影响耗时特征，不改任何功能/兼容行为。
+    import hmac
+    if not hmac.compare_digest(str(x_admin_password or ""), settings.admin_password):
         raise HTTPException(401, "管理密码错误")
 
 
@@ -842,7 +846,11 @@ async def _scheduled_scan(root: str) -> None:
                 # （真机 873/1166）。这一步幂等，只改最新版本的 metadata_json，
                 # 不造新版本、不动指纹（造版本＝伪造追更）。
                 try:
-                    _vm = recompute_version_metadata(db, dry_run=False)
+                    # v2.1.68 修 bug：原写裸名 `recompute_version_metadata(...)`，
+                    # 但 main.py 从未导入该符号（定义在 share_center_v2），每次
+                    # NameError 被 except 吞掉 → v2.1.57 元数据回填从未执行。
+                    # 改模块限定调用，与 test_v2157 的 sc2.recompute_* 口径一致。
+                    _vm = share_center_v2.recompute_version_metadata(db, dry_run=False)
                     if _vm.get("fixed"):
                         logger.info("[scan] 作品信息重算：修正 %s 个版本快照", _vm["fixed"])
                     db.commit()
@@ -929,7 +937,13 @@ def _run_share_center_v2_cycle_in_thread(limit: int = 20) -> dict:
     try:
         with SessionLocal() as db:
             try:
-                share_center_v2.ensure_defaults(db)
+                # v2.1.68（等价优化）：原在这里多调一次 `ensure_defaults(db)`，
+                # 但 `run_cycle()` 第一行就是同一个幂等调用（share_center_v2:5045）。
+                # 两次紧邻、同一 session、纯幂等（只补缺失的默认配置/迁移），
+                # 第一次执行后第二次全是空转查询。删掉外层这次，run_cycle 内
+                # 那次照常执行，初始化语义与结果完全一致，只省每轮 27+ 次查询。
+                # py-spy 实测（2026-11-29）：5 秒周期线程栈确实两次都在
+                # ensure_defaults → _migrate_category_windows → _category_stock。
                 return asyncio.run(asyncio.wait_for(
                     share_center_v2.run_cycle(db, limit=limit),
                     timeout=SHARE_CENTER_CYCLE_TIMEOUT_SECONDS,
@@ -1226,7 +1240,7 @@ async def lifespan(app: FastAPI):
         logger.warning("[bot] 退出时轮询状态落库失败（不影响停止）：%s", exc)
 
 
-app = FastAPI(title="Ya-TG", version="2.1.67", lifespan=lifespan)
+app = FastAPI(title="Ya-TG", version="2.1.68", lifespan=lifespan)
 ADMIN = [Depends(check_admin)]
 # 分享中心 v2：所有端点走后台会话鉴权；前端只做管理入口。
 app.include_router(share_center_v2.router, prefix="/api/sc", dependencies=ADMIN)
@@ -1237,7 +1251,7 @@ app.include_router(tg_stats_api.router, prefix="/api/sc", dependencies=ADMIN)
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "timezone": "Asia/Shanghai", "version": "2.1.67", "app": "Ya-TG"}
+    return {"ok": True, "timezone": "Asia/Shanghai", "version": "2.1.68", "app": "Ya-TG"}
 
 
 @app.exception_handler(PoolTimeoutError)
@@ -4733,7 +4747,8 @@ async def _refresh_library_from_b(db: Session, *, reconcile: bool = True,
     # 幂等：只改最新版本的 metadata_json，不造新版本、不动指纹。
     if auto_identify:
         try:
-            out["version_meta"] = recompute_version_metadata(db, dry_run=False)
+            # v2.1.68 修 bug：同上，改模块限定调用（原裸名从未导入）。
+            out["version_meta"] = share_center_v2.recompute_version_metadata(db, dry_run=False)
             db.commit()
         except Exception as exc:
             db.rollback()
@@ -5762,8 +5777,12 @@ def _enqueue_ready(db: Session, x: Resource, rule: Rule) -> bool:
         return False  # 停用的频道/Bot 不入队，启用后由回溯补齐
     # 同一作品（含自身与所有兄弟单集）在该频道已有任意队列项就不再入队
     # v2.1.64：投影化——入队去重只要 id + 作品键列，不再全实体加载 24k 行。
+    # v2.1.68（等价优化）：`_work_key(x)` 是纯函数却写在列表推导的判据里，
+    # 会对投影出的每一行重算一次（2.5 万行 = 2.5 万次无谓调用）。提到循环外
+    # 算一次，判据语义与结果完全一致。
+    _x_key = _work_key(x)
     all_members = [s.id for s in _resource_light_rows(db)
-                   if _work_key(s) == _work_key(x)]
+                   if _work_key(s) == _x_key]
     exists = db.scalar(select(QueueItem).where(
         QueueItem.resource_id.in_(all_members),
         QueueItem.channel_id == rule.channel_id).limit(1))

@@ -1223,6 +1223,34 @@ _SYNC_VERSION_COLS = (
 )
 
 
+def _sync_preload(db: Session) -> tuple[dict, set, dict]:
+    """v2.1.68（等价优化）：把 sync 循环里三类逐作品查询预载成索引。
+
+    原来对每部作品各查一次 `SCWorkCategory` / `SCLibraryVersion(fingerprint)` /
+    `max(version_no)`，真机 692 部 × 3 = 2076 次 SELECT/轮、每 5 秒一轮。
+    这三类都是**只读判定**，且 `grouped` 保证每个 work_key 在循环里只出现一次，
+    循环开始前一次性预载与逐条实时查询结果完全一致：
+      · ownership 存 ORM 对象本体 —— 下游 `ownership.category_key = ...` 的
+        修改仍被同一 session 追踪，写回语义不变；
+      · version_fps 存 (work_key, fingerprint) 元组集合 —— 判重结果不变；
+      · latest_nos 存每作品最大 version_no —— 新行版本号计算结果不变。
+    新增行都在循环内 `db.add`、末尾 `db.commit`，不会回头影响这三份索引。
+    """
+    ownership = {str(w.work_key or ""): w
+                 for w in db.scalars(select(SCWorkCategory)).all()}
+    ver_rows = db.execute(select(SCLibraryVersion.work_key,
+                                 SCLibraryVersion.fingerprint,
+                                 SCLibraryVersion.version_no)).all()
+    version_fps = {(str(wk or ""), str(fp or "")) for wk, fp, _ in ver_rows}
+    latest_nos: dict[str, int] = {}
+    for wk, _fp, vno in ver_rows:
+        k = str(wk or "")
+        n = int(vno or 0)
+        if n > latest_nos.get(k, 0):
+            latest_nos[k] = n
+    return ownership, version_fps, latest_nos
+
+
 def sync_library_versions(db: Session) -> dict[str, int]:
     """按资源事实生成作品级版本快照与唯一主归属。
 
@@ -1243,6 +1271,8 @@ def sync_library_versions(db: Session) -> dict[str, int]:
     categories = 0
     updated = 0
     ensured: set[str] = set()   # 本轮已确保存在的分类键，省掉重复查询
+    # v2.1.68：三类只读判定预载一次（等价性见 _sync_preload 文档）
+    ownership_idx, version_fp_idx, latest_no_idx = _sync_preload(db)
     for work_key, rows in grouped.items():
         ordered = sorted(rows, key=lambda r: (str(r.file_id or ""), int(r.size or 0), int(r.utime or 0)))
         # v2.1.54：归类**每轮重算**，且扫全部资源而不是只看 ordered[0]。
@@ -1252,7 +1282,7 @@ def sync_library_versions(db: Session) -> dict[str, int]:
         if category_key not in ensured:
             _ensure_category(db, category_key, media_type)
             ensured.add(category_key)
-        ownership = db.scalar(select(SCWorkCategory).where(SCWorkCategory.work_key == work_key))
+        ownership = ownership_idx.get(work_key)   # v2.1.68：批量预载（原逐条 db.scalar）
         if ownership is None:
             db.add(SCWorkCategory(work_key=work_key, category_key=category_key,
                                   media_type=media_type, source="tmdb", confidence=1.0))
@@ -1285,16 +1315,11 @@ def sync_library_versions(db: Session) -> dict[str, int]:
             f"{r.file_id}:{r.size or 0}" for r in rows
         ))
         fingerprint = hashlib.sha256(fingerprint_src.encode("utf-8")).hexdigest()
-        exists = db.scalar(
-            select(SCLibraryVersion).where(SCLibraryVersion.work_key == work_key,
-                                           SCLibraryVersion.fingerprint == fingerprint)
-        )
+        # v2.1.68：批量预载判重/最大版本号（原两条逐作品 db.scalar）
+        exists = (work_key, fingerprint) in version_fp_idx
         if exists:
             continue
-        latest_no = db.scalar(
-            select(func.coalesce(func.max(SCLibraryVersion.version_no), 0)).where(
-                SCLibraryVersion.work_key == work_key)
-        ) or 0
+        latest_no = latest_no_idx.get(work_key, 0)
         rep = ordered[0]
         # v2.1.57（真机：推送标题、hashtag、分享目标全是单集信息）：元数据改成
         # **按整组行**解析，不再照抄 `ordered[0]` 那一行。扫描入库那一刻它的
