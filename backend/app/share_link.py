@@ -133,20 +133,6 @@ def confirm_inactive_if_due(db: Session, work_key: str) -> dict:
     return {"changed": True, "state": LINK_INACTIVE}
 
 
-def mark_manual_review(db: Session, work_key: str, note: str = "") -> dict:
-    """人工核验入队 → manual_review（等待人工判定，不自动改 inactive）。"""
-    rec = current_link(db, work_key)
-    if not rec:
-        return {"changed": False}
-    rec.link_state = LINK_MANUAL_REVIEW
-    info = _load_verified(rec.verified_result)
-    if note:
-        info["manual_note"] = str(note)[:300]
-    rec.verified_result = _dump_verified(info)
-    db.flush()
-    return {"changed": True, "state": LINK_MANUAL_REVIEW}
-
-
 def cleanup_link(db: Session, work_key: str, operator: str = "manual") -> dict:
     """手动清理：置 cleaned + current_flag=0（归档）+ cleaned_at。
 

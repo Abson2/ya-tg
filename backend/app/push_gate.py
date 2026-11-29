@@ -117,12 +117,19 @@ def find_mirror_media(db: Session, work_key: str = "", resources=None) -> list[M
     names = {_norm(getattr(r, "media_title", "")) for r in (resources or ())}
     names.discard("")
     if names:
-        rows = []
-        for m in db.scalars(select(MirrorMedia).where(MirrorMedia.title_standard != "")).all():
-            if _norm(m.title_standard) in names:
-                rows.append(m)
-        if rows:
-            return rows
+        # v2.1.69（等价优化）：这门兜底判定只看 `title_standard` 一列，原来却把
+        # 整张映射表实例化成 ORM 实体（真机 726 行、每行带多个 Text 列），而且是在
+        # 「每个作品判一次门禁」的路径上。改成两列窄投影先筛出 id，再按 id 取实体
+        # 返回——返回值类型与内容不变（仍是 MirrorMedia 实例列表）。
+        hit_ids: list[int] = []
+        for mid, title in db.execute(
+                select(MirrorMedia.id, MirrorMedia.title_standard)
+                .where(MirrorMedia.title_standard != "")).all():
+            if _norm(title) in names:
+                hit_ids.append(int(mid))
+        if hit_ids:
+            return list(db.scalars(
+                select(MirrorMedia).where(MirrorMedia.id.in_(hit_ids))).all())
     return []
 
 

@@ -1082,9 +1082,5 @@ def migrate() -> None:
                 logger.warning("[db] 旧队列收敛失败（下次启动重试）：%s", exc)
 
 
-def rowdict(row) -> dict:
-    return {c.key: getattr(row, c.key) for c in row.__table__.columns}
-
-
 def json_dumps(value) -> str:
     return json.dumps(value, ensure_ascii=False)

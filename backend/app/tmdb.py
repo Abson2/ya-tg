@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 
 from . import runtime_config
 from .config import settings
-from .utils import parse_media_name
+from .utils import parse_media_name, scrub_secrets
 
 BASE = "https://api.themoviedb.org/3"
 IMAGE_BASE = "https://image.tmdb.org/t/p"
@@ -381,10 +381,6 @@ def _as_list(value) -> list[str]:
 
 
 as_list = _as_list  # 公开别名，供 publisher 等模块复用
-
-
-def genre_label(value) -> str:
-    return "、".join(_as_list(value))
 
 
 def country_label(value) -> str:
@@ -868,16 +864,6 @@ async def identify(name: str, db: Session | None = None, path_hint: str = "",
             "hint": hint, "ai": ai_info, "candidates": ranked, "best": None}
 
 
-async def identify_by_filename(name: str, db: Session | None = None,
-                               path_hint: str = "", use_ai: bool = True) -> list[dict]:
-    """兼容旧调用：返回排序后的候选列表（不再自动回退 movie）。"""
-    try:
-        result = await identify(name, db, path_hint, use_ai)
-        return result["candidates"]
-    except TmdbAuthError:
-        raise
-
-
 async def test_connection(db: Session) -> dict:
     """用配置连接 TMDB 做一次真实请求，返回是否可用与识别到的模式。"""
     st = auth_status(db)
@@ -887,7 +873,11 @@ async def test_connection(db: Session) -> dict:
         await _get("/search/movie", {"query": "test", "page": 1}, db)
         return {"ok": True, "mode": st["mode"], "message": "连接成功，密钥有效", "masked": st["masked"]}
     except Exception as exc:
-        return {"ok": False, "mode": st["mode"], "message": str(exc), "masked": st["masked"]}
+        # v2.1.69：不再把异常原文直出。httpx 的异常会带上完整请求 URL
+        # （含 api_key 查询串），原来会一路显示到管理端页面。抹凭据后截断，
+        # 仍然保留「是什么错」，排查不受影响。
+        return {"ok": False, "mode": st["mode"],
+                "message": scrub_secrets(str(exc)), "masked": st["masked"]}
 
 
 def poster_url(path: str, size: str = "w500") -> str:

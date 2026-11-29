@@ -901,30 +901,6 @@ def _assign_category_segments(prefs: list[dict[str, Any]],
     return {k: [v] for k, v in _assign_category_windows(prefs, quiet).items()}
 
 
-def _fallback_window(
-    quiet: tuple[int, int] | None,
-    segments: list[tuple[int, int]],
-) -> tuple[int, int]:
-    """段用完后的兜底时段——必须**不与静默区间重叠**。"""
-    if not quiet:
-        return FULL_DAY_WINDOW
-    # 静默区间之外的最大连续区间
-    hours = [h for h in range(24) if not _window_overlaps_quiet((h, h + 1), quiet)]
-    if not hours:
-        # 全天都在静默里：退回首个可用段（此时任何时段都推不出去）
-        return segments[0] if segments else FULL_DAY_WINDOW
-    best_start, best_len = hours[0], 1
-    cur_start, cur_len = hours[0], 1
-    for prev, cur in zip(hours, hours[1:]):
-        if cur == prev + 1:
-            cur_len += 1
-        else:
-            cur_start, cur_len = cur, 1
-        if cur_len > best_len:
-            best_start, best_len = cur_start, cur_len
-    return (best_start, min(24, best_start + best_len))
-
-
 def _looks_like_title(value: str) -> bool:
     """判断字符串像作品名而不是文件名（带视频扩展名的按文件名处理）。"""
     text = str(value or "").strip()
@@ -1388,12 +1364,29 @@ def recompute_version_metadata(db: Session, *, dry_run: bool = False) -> dict[st
                                share_dir_id=r[6], parent_id=r[7], poster_path=r[8])
         grouped.setdefault(utils.work_group_key(proj), []).append(proj)
 
-    latest: dict[str, SCLibraryVersion] = {}
-    for v in db.scalars(select(SCLibraryVersion)).all():
-        wk = str(v.work_key or "")
-        cur = latest.get(wk)
-        if cur is None or int(v.version_no or 0) > int(cur.version_no or 0):
-            latest[wk] = v
+    # v2.1.69（等价优化）：原来 `select(SCLibraryVersion)` 把全部版本行实例化成实体
+    # （真机 1238 行，每条都带 metadata_json 大文本），而本函数每个作品只用到
+    # **最新那一条**。改成先用三列窄投影定位最新版本的 id，再只把这些实体取回来。
+    # 判断逻辑与原先逐条比较逐字一致：同一作品取 version_no 最大者，并列时保留
+    # 先出现的那条；`latest` 的键顺序也仍是「作品键首次出现」的顺序。
+    ver_rows = db.execute(select(SCLibraryVersion.id, SCLibraryVersion.work_key,
+                                 SCLibraryVersion.version_no)).all()
+    latest_ids: dict[str, int] = {}
+    latest_nos: dict[str, int] = {}
+    for vid, wk_raw, vno in ver_rows:
+        wk = str(wk_raw or "")
+        n = int(vno or 0)
+        if wk not in latest_ids or n > latest_nos[wk]:
+            latest_ids[wk] = int(vid)
+            latest_nos[wk] = n
+    if latest_ids:
+        _ver_objs = {int(v.id): v for v in db.scalars(
+            select(SCLibraryVersion).where(
+                SCLibraryVersion.id.in_(list(latest_ids.values())))).all()}
+    else:
+        _ver_objs = {}
+    latest: dict[str, SCLibraryVersion] = {
+        wk: _ver_objs[vid] for wk, vid in latest_ids.items() if vid in _ver_objs}
 
     checked = fixed = skipped = 0
     samples: list[dict] = []
@@ -5993,33 +5986,10 @@ def _category_preference(db: Session) -> list[dict[str, Any]]:
     return items
 
 
-def _assign_peak_windows(prefs: list[dict[str, Any]]) -> dict[str, tuple[int, int]]:
-    """按偏好排名把分类分配到**高峰独占时段**（每 2 小时一段，共 12 段）。
-
-    用户口径（v2.1.2）：「举例 12 个分类，均匀地分布到 24 个小时里面，每两个小时
-    对应一个分类，观看用户多的倾向分类排在观影高峰时段，不要只分白天、夜间，
-    太宽泛了」——因此由「昼夜两档」升级为「12 段高峰序列」。
-
-    规则：
-      - 偏好排名第 1 名的分类占用**最高峰时段**（20:00–22:00 黄金档），
-        第 2 名次高峰（18:00–20:00），依次映射到 PEAK_SEGMENT_ORDER；
-      - 前 12 名**互不重叠**，恰好铺满 0–24 全天 12 段；
-      - 第 13 名及以后保持**全天窗口** 0–24（不限时段），
-        保证长尾分类仍能产出，不因前 12 名独占时段而完全推不出去。
-
-    高峰顺序是**固定默认**（不随真实数据波动），观影作息是稳定的行业规律，
-    真实推送量只决定「谁排前面」，不决定「什么时候是高峰」。
-    """
-    if not prefs:
-        return {}
-    out: dict[str, tuple[int, int]] = {}
-    for idx, item in enumerate(prefs):
-        key = item["category_key"]
-        if idx < len(PEAK_SEGMENT_ORDER):
-            out[key] = PEAK_SEGMENT_ORDER[idx]
-        else:
-            out[key] = FULL_DAY_WINDOW
-    return out
+# v2.1.69：删除 `_assign_peak_windows`（按偏好把分类塞进 12 段高峰的旧口径）。
+# 自 v2.1.53 起段位改由 `_assign_category_windows` / `_segments_by_stock` 按库存与
+# 偏好共同分配，该函数全仓检索 0 调用。留一行墓碑，避免后来者照着旧口径再写一份
+# 平行实现——「段位怎么分」只许有一处权威。
 
 
 @router.get("/preference")

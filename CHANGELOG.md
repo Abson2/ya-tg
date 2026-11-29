@@ -6,6 +6,94 @@
 
 > 文档分工：`README.md` 只讲功能、部署与使用；逐版本的变更与修复细节统一写在这里，不写进 README。
 
+## v2.1.69 (2026-11-29)
+
+> 第二轮审计收口，用户口径：「1、2、3 一起完成后再发版」——
+> ① 冗余/低效代码**等价**优化 ② 全局 0 调用死代码清理 ③ 安全低危三项修复。
+> 三项都做在同一版里，**全部经等价性证明 + 反证**；只有登录限流与两处脱敏是
+> 用户明确要求的行为加固（前者只在连续输错时生效，正确密码任何时候都能登）。
+
+### 一、冗余/低效代码的等价优化（7 项）
+
+审计清单里 8 项，实际改 7 项、2 项经核实无需改动（见本节末）。
+
+| # | 位置 | 原写法 | 改成 | 等价性 / 收益 |
+|---|---|---|---|---|
+| 1 | `publisher.py` 已发送项预载 | 查已发送队列项后**逐条 `db.get(Resource)`** 再算作品键 | 一次 `JOIN` 取「目录 / TMDB / 类型 / id」四列直接算键 | 真机每轮 **469 次单行查询 → 1 次**。`if sres:` 本就在丢弃「资源已不存在/已归档」，INNER JOIN 丢的是同一批行（`db.get` 对归档行返回 `None` 已实测） |
+| 2 | `main.process_change_events` | 为找几部作品把**整张 resources 表**实例化成实体 | 先 6 列投影建「作品键 → id」索引，事件命中才按 id 取实体 | 真机 27462 行 × ≈5 KiB → 一次性峰值 **+120 MiB** 变几百 KB；分组内容、成员顺序、代表资源判定逐项相同 |
+| 3 | `main._recheck_gated_push` | 同上全表实体化（每次改名批次后都跑） | 同一索引，先剔除已入队作品再按 id 取实体 | 同上；真正需要实体的只剩「未入队且门禁可能已通过」的那几部 |
+| 4 | `main.batch_library` `set_finish` | 全表实体化写在 **`for rid in p.ids` 循环体内** → 选 N 部就 N 遍全表 | 整批复用同一份投影索引，按作品键取成员 | **O(n²) → O(n)**；批量勾选几十部时不再把内存顶穿 |
+| 5 | `main.mirror_level_detail` | 每行一次 `query(MirrorFile).count()`（limit=500 → 最多 500 次往返） | 一次 `GROUP BY media_id` 同时取「文件总数」与「失败数」 | 500 次往返 → **1 次**；两条谓词与原来逐字相同 |
+| 6 | `share_center_v2.recompute_version_metadata` | `select(SCLibraryVersion)` 把**全部版本行连 `metadata_json` 一起**实例化 | 3 列窄投影先定位「每作品最新版本 id」，再按 id 取实体 | 1238 条实体 → 692 条；判断逻辑（取 version_no 最大、并列保留先出现）与键顺序逐字不变 |
+| 7 | `push_gate.find_mirror_media` 标题兜底 | 为按标题匹配把**整张映射表**实例化成实体 | 2 列投影先筛 id，再按 id 取实体返回 | 726 行实体 → 2 列；返回值仍是实体列表，命中结果不变 |
+
+**核实后不改的 2 项**（审计清单有、实际不成立）：
+- `main.mirror_status` 的「全表补名字」已在 **v2.1.54** 改成两列投影，本版无需再动；
+- `push_gate._files_english_ok` 的 `select(MirrorFile)` 带 `media_id == media.id` 谓词，
+  是逐作品查询、**不是全表扫描**（真机每部约 35 行）。改它属于重写门禁取值路径，
+  收益小、风险大，不做。
+
+**新增 `tests/test_v2169_audit_round2.py`（17 项）**，做法是把「旧写法」原样重写在
+测试里，用真实数据同时跑新旧两条路径断言全等——谁把新写法改坏，对比当场就红。
+- `_work_group_key` 三个分支（目录 / TMDB / 文件）+ 空值 0 值全等；
+- 已发送项预载：JOIN 版 vs 逐条 `db.get` 版映射全等（含「归档行两边都必须丢弃」）；
+- `_work_member_index` / `_work_members_by_key` vs 全表实体分组全等（含**成员顺序**）；
+- `mirror_level_detail` 的 files / failed_files vs 逐行 `count()` 全等；
+- `recompute_version_metadata`：只改最新版本、历史版本一字不动。
+
+**反证（逐项回到旧写法 → 必须报红 → 还原）**：
+| 回退项 | 结果 |
+|---|---|
+| `_recheck_gated_push` 改回全表实体 | 静态守护 1 红 |
+| `batch_library` 改回循环体内全表 | 静态守护 1 红（同上一条用例） |
+| `publisher` 改回逐条 `db.get(Resource, srid)` | AST 守护 1 红 |
+| `mirror_level_detail` 改回逐行 `count()` | 1 红 |
+| `recompute_version_metadata` 改回整表实体 | 1 红 |
+
+> **一处自我纠错（如实记录）**：`recompute_version_metadata` 这条用例第一版写的是
+> 「`checked == 2`」，但旧实现逐条更新后 `len(latest)` 同样是作品数 —— 新旧都等于 2，
+> **根本区分不出优劣**，属于假反证（实测把代码改回旧写法仍然全绿）。已改为直接检查
+> 真实 SQL：凡是查 `sc_library_versions` 且带 `metadata_json` 的语句**必须带 WHERE**，
+> 旧写法没有 WHERE，回归立刻报红。其余 4 条反证一次即红，未发现同类问题。
+
+### 二、死代码清理（10 处，全仓调用数确认为 0）
+
+| 模块 | 符号 |
+|---|---|
+| `db.py` | `rowdict` |
+| `mirror.py` | `_resolve_b_dir`、`_work_dir_of` |
+| `share_center_v2.py` | `_fallback_window`、`_assign_peak_windows`（自 v2.1.53 起段位改由 `_assign_category_windows` 决定，旧口径废弃） |
+| `tmdb.py` | `genre_label`、`identify_by_filename` |
+| `share_link.py` | `mark_manual_review` |
+| `main.py` | `_normalize_work_name` |
+| `tg_stats.py` | `close_client` |
+
+**核实方式**：全仓 `grep`（含 `tests/`、前端、脚本、CI 配置）+ 排除字符串/`getattr`
+动态引用后，这 10 个符号只剩定义行本身。两处「疑似引用」经核实是**测试函数名子串巧合**
+（`test_assign_peak_windows_by_preference` 实际调的是 `_assign_category_windows`，
+`test_normalize_work_name_memoized...` 调的是 `utils.normalize_work_name`），不是调用。
+
+**删除后复查**：`PEAK_SEGMENT_ORDER` / `_target_children_cached` / `_window_overlaps_quiet` /
+`LINK_MANUAL_REVIEW` / `_CLIENT_LOCK` / `_session_path` 等相邻符号仍有其它调用方，
+**没有**因这次删除产生新的孤立代码。
+
+### 三、安全低危三项收口
+
+| # | 问题 | 处理 |
+|---|---|---|
+| 1 | `custom_bot_token` 明文回显 | `/api/tg/extra-config` 读取与保存的响应**都不再吐 token**（固定空串），另给 `custom_bot_token_set` 供页面判断「历史上配过」。该键自 v0.9.2 起已不参与发送、保存时本就清空，存量旧值此前会被原样送到浏览器 |
+| 2 | `str(exc)` 直出 | 新增 `utils.scrub_secrets()`（抹 `token` / `api_key` / `password` / `Bearer xxx` 等凭据 + 截断 300 字），与既有 `scrub_upstream_internals()`（去上游服务名/接口路径）串联成 `_safe_error_text()`，应用于光鸭授权 / 短信登录 / OpenAPI 验证 / `tmdb.test_connection`。**保留「说了什么事」**，只抹敏感值 |
+| 3 | 登录无失败限流 | `/api/auth/login` 增加进程内滑动窗口：同一来源 **5 分钟内失败满 5 次 → 429**，锁定期间给出剩余秒数；**登录成功立刻清零**。只统计「真的比对过密码且失败」，弱口令/占位符的 503 不计（那是部署没配好，不该让正常用户等冷却）。限流键取 `X-Forwarded-For` 首段（隧道/反代场景），键数上限 1024 防被随机头撑爆 |
+
+### 四、验证与回滚
+
+- 全量 **2533 passed / 0 failed**（2516 + 新增 17）。
+- 前端 `npm run build` 通过；本版**未改任何前端逻辑**（只跟随版本号联动构建产物）。
+- 测试夹具补一处加固：`conftest` 的 autouse 清理里加入 `_login_fails.clear()`，
+  避免「前一个用例连输错几次」把后面正常登录的用例挡成 429（跨用例假红）。
+- **回滚**：`IMAGE_TAG=v2.1.68`。本版**无数据库结构变更、无配置项变更、无接口契约变更**
+  （唯一可见差异：登录连续输错 5 次会返回 429；`custom_bot_token` 不再回显）。
+
 ## v2.1.68 (2026-11-29)
 
 > 一次全面代码审计的收口：**修两个「功能写了却从未执行」的致命 bug** + **四项

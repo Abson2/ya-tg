@@ -1401,40 +1401,6 @@ async def _target_children_cached(api: GuangYaWebFiles, parent_id: str,
     return cache[parent_id]
 
 
-async def _resolve_b_dir(api: GuangYaWebFiles, b_root: str,
-                         cats: list[tuple[str, str]], work_name: str,
-                         star_naming: bool, cache: dict):
-    """逐级把 A 的目录路径映射到 B，返回 (目标目录ID, 缺失清单, 已解析链)。
-
-    分类目录按原名匹配（B 库不改名）；影视主目录按归一化名匹配（带 · / 无标记都能命中）。
-    本函数只供旧映射回查；实际建目录走 sync_rule._ensure_child（create_dir 已由 HAR 取证）。
-    """
-    parent = str(b_root)
-    missing: list[dict] = []
-    chain: list[tuple[str, str, str, str]] = []  # (A目录ID, 名称, kind, B目录ID)
-    for cat_name, cat_id in cats:
-        children = await _target_children_cached(api, parent, cache)
-        fid = children.get(normalize_work_name(cat_name)) or ""
-        if not fid:
-            missing.append({"parent_id": parent, "name": standard_media_name(cat_name),
-                            "kind": "分类目录", "star": False,
-                            "tip": "在 B 库建立同名目录，名称保持不变，不要加 ·"})
-            return "", missing, chain
-        chain.append((cat_id, cat_name, "category", fid))
-        parent = fid
-    children = await _target_children_cached(api, parent, cache)
-    fid = children.get(normalize_work_name(work_name)) or ""
-    expected = (star_media_name(standard_media_name(work_name)) if star_naming
-                else standard_media_name(work_name))
-    if not fid:
-        missing.append({"parent_id": parent, "name": expected,
-                        "kind": "影视主目录", "star": bool(star_naming),
-                        "tip": "这是影视主目录，按 · 约定命名" if star_naming else "保持标准影视名"})
-        return "", missing, chain
-    chain.append(("", work_name, "work", fid))
-    return fid, missing, chain
-
-
 def _record_dir(db: Session, rule_id: int, source_dir_id: str, parent_target_id: str,
                 name: str, kind: str, cat_path: str, target_dir_id: str, status: str,
                 error: str = "") -> None:
@@ -2233,21 +2199,6 @@ async def _target_children(api: GuangYaWebFiles, parent_id: str) -> dict[str, st
         if fid and key:
             out[key] = fid
     return out
-
-
-def _work_dir_of(node: dict, nodes: dict[str, dict], root: str) -> dict | None:
-    """从文件所在目录往上找「A 根目录的直接子目录」= 影视主目录。
-
-    兼容两种层级：未整理（剧名/单集）与已整理（剧名/Season N/单集）。
-    """
-    cur = node
-    seen = set()
-    while cur and cur.get("parent") and cur["parent"] != root and cur["id"] not in seen:
-        seen.add(cur["id"])
-        cur = nodes.get(cur["parent"])
-    if not cur or cur["id"] == root or cur.get("parent") != root:
-        return None
-    return cur
 
 
 def _media_files(work: dict, nodes: dict[str, dict]) -> list[tuple[dict, dict]]:

@@ -381,19 +381,6 @@ async def _ensure_authorized(client, db: Session | None = None) -> None:
         raise MTProtoUnavailable(f"用 Bot 令牌自动登录失败：{str(exc)[:200]}") from exc
 
 
-async def close_client(db: Session) -> None:
-    """关闭并丢弃缓存客户端（应用退出 / 换号时调用）。"""
-    key = str(_session_path(db))
-    with _CLIENT_LOCK:
-        client = _CLIENTS.pop(key, None)
-    if client is None:
-        return
-    try:
-        await client.disconnect()
-    except Exception:
-        pass
-
-
 # ---------------------------------------------------------------------------
 # 采集
 # ---------------------------------------------------------------------------

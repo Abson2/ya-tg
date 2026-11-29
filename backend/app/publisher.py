@@ -540,14 +540,25 @@ async def _send_telegram(db: Session, q: QueueItem, res: Resource, channel: Chan
     return True, str((data.get("result") or {}).get("message_id", "")), "", retry_after
 
 
-def _work_group_key(res: Resource) -> str:
-    """运行时整剧去重键（与后端展示/入队口径一致）：目录 > TMDB > 单文件。"""
-    dir_id = str(getattr(res, "share_dir_id", "") or "")
+def _work_group_key_from_cols(share_dir_id, tmdb_id, media_type, rid) -> str:
+    """v2.1.69：`_work_group_key` 的「四列」版本，判据逐字相同。
+
+    有些地方只需要算键、不需要资源对象的其它字段（例如把历史已发送项的
+    作品键预载成映射）。那些地方原来写 `db.get(Resource, srid)` 再算键，
+    真机每轮 469 次单行查询。改成一次 JOIN 取四列后直接算，结果完全一致。
+    """
+    dir_id = str(share_dir_id or "")
     if dir_id:
         return f"dir:{dir_id}"
-    if res.tmdb_id:
-        return f"tmdb:{res.media_type or ''}:{res.tmdb_id}"
-    return f"file:{res.id}"
+    if tmdb_id:
+        return f"tmdb:{media_type or ''}:{tmdb_id}"
+    return f"file:{rid}"
+
+
+def _work_group_key(res: Resource) -> str:
+    """运行时整剧去重键（与后端展示/入队口径一致）：目录 > TMDB > 单文件。"""
+    return _work_group_key_from_cols(
+        getattr(res, "share_dir_id", ""), res.tmdb_id, res.media_type, res.id)
 
 
 def _run_share_center_v2_in_thread(limit: int = 20) -> None:
@@ -728,14 +739,20 @@ async def _process_queue_core(db: Session, limit: int = 20) -> dict:
         involved_channels = {q.channel_id for q in rows}
         sent_keys_by_channel: dict[int, dict[str, int]] = {}
         if involved_channels:
-            for sid, sch, srid in db.execute(
-                select(QueueItem.id, QueueItem.channel_id, QueueItem.resource_id).where(
-                    QueueItem.status == "sent",
-                    QueueItem.channel_id.in_(involved_channels))
+            # v2.1.69（等价优化）：原来这里是「查已发送项 → 逐条 db.get(Resource) 算键」，
+            # 真机每轮 469 次单行查询。改成一次 JOIN 直接取算键所需的四列。
+            # 等价性：`if sres:` 本来就是在丢弃「资源已不存在 / 已归档」的项
+            # （db.get 对归档行返回 None，全局归档过滤器对 SELECT 同样生效，
+            #  已实测确认），INNER JOIN 天然丢掉的正是这两类行 —— 一一对应。
+            for sid, sch, srid, sdir, tid, mtype in db.execute(
+                select(QueueItem.id, QueueItem.channel_id, QueueItem.resource_id,
+                       Resource.share_dir_id, Resource.tmdb_id, Resource.media_type)
+                .join(Resource, Resource.id == QueueItem.resource_id)
+                .where(QueueItem.status == "sent",
+                       QueueItem.channel_id.in_(involved_channels))
             ).all():
-                sres = db.get(Resource, srid)
-                if sres:
-                    sent_keys_by_channel.setdefault(int(sch), {})[_work_group_key(sres)] = int(sid)
+                sent_keys_by_channel.setdefault(int(sch), {})[
+                    _work_group_key_from_cols(sdir, tid, mtype, srid)] = int(sid)
         # v2.1.3：单轮发送墙钟预算起点。超预算即停止本轮，剩余条目留给下一轮。
         round_started = time.monotonic()
         for idx, q in enumerate(rows):

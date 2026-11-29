@@ -17,11 +17,11 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
@@ -46,9 +46,9 @@ from .security import decrypt_secret, encrypt_secret, is_masked_secret, mask_sec
 logger = logging.getLogger(__name__)
 
 from .utils import (as_utc, is_video_file, normalize_work_name, parse_media_name,
-                    retry_after_seconds, scrub_upstream_internals, source_query_hint,
-                    standard_media_name, star_media_name, strip_tmdb_tag, utcnow,
-                    work_episode_numbers, work_group_key)
+                    retry_after_seconds, scrub_secrets, scrub_upstream_internals,
+                    source_query_hint, standard_media_name, star_media_name,
+                    strip_tmdb_tag, utcnow, work_episode_numbers, work_group_key)
 
 scheduler = AsyncIOScheduler(timezone="Asia/Shanghai")
 
@@ -329,6 +329,79 @@ def check_admin(
     import hmac
     if not hmac.compare_digest(str(x_admin_password or ""), settings.admin_password):
         raise HTTPException(401, "管理密码错误")
+
+
+# ---------------------------------------------------------------------------
+# v2.1.69 安全加固（低危项收口）
+# ---------------------------------------------------------------------------
+# ① 错误文本脱敏：httpx 的异常会把**完整请求 URL**（含 access_token / api_key 查询串）
+#    拼进 str(exc)，第三方 SDK 也会原样带上响应体。这些文本此前直接进接口响应
+#    （管理端可见）。统一走 `utils.scrub_secrets` 抹凭据 + 截断，再叠一层既有的
+#    `scrub_upstream_internals` 去上游内部标识——「说清了出什么事」的部分一律保留。
+def _safe_error_text(exc, limit: int = 300) -> str:
+    """把异常转成可展示文本：抹上游标识 + 抹凭据 + 截断。"""
+    return scrub_secrets(scrub_upstream_internals(str(exc or "").strip()), limit=limit)
+
+
+# ② 登录限流：`/api/auth/login` 此前**没有任何限流**，管理员密码可被在线暴力枚举
+#    （本项目部署在公网隧道后，风险真实存在）。做进程内滑动窗口：同一来源 5 分钟内
+#    密码比对失败满 5 次即锁定，锁定期间一律 429；登录成功立刻清零。
+#    只统计「真的比对过密码且失败」——弱口令/占位符的 503 不计（那是部署没配好，
+#    要用户去改 .env，不是攻击尝试，不该让正常用户等冷却）。
+_LOGIN_FAIL_WINDOW = 300.0
+_LOGIN_FAIL_MAX = 5
+_LOGIN_FAIL_MAX_KEYS = 1024      # 键数上限，防被随机 XFF 撑爆内存
+_login_fails: dict[str, list[float]] = {}
+_login_fails_lock = threading.Lock()
+
+
+def _login_client_key(request) -> str:
+    """限流键：真实客户端 IP（隧道/反代场景取 X-Forwarded-For 首段）。"""
+    try:
+        fwd = str(request.headers.get("x-forwarded-for") or "").strip()
+        if fwd:
+            return fwd.split(",")[0].strip()
+        return str(getattr(request.client, "host", "") or "unknown")
+    except Exception:
+        return "unknown"
+
+
+def _login_prune_locked(now: float) -> None:
+    """（持锁调用）清掉过窗记录；键太多时先丢掉已清空的键。"""
+    stale = [k for k, v in _login_fails.items()
+             if not v or now - v[-1] >= _LOGIN_FAIL_WINDOW]
+    for k in stale:
+        _login_fails.pop(k, None)
+
+
+def _login_throttle_check(key: str) -> None:
+    now = time.monotonic()
+    with _login_fails_lock:
+        hits = [t for t in _login_fails.get(key, ()) if now - t < _LOGIN_FAIL_WINDOW]
+        if hits:
+            _login_fails[key] = hits
+        else:
+            _login_fails.pop(key, None)
+        if len(hits) >= _LOGIN_FAIL_MAX:
+            wait = int(_LOGIN_FAIL_WINDOW - (now - hits[0])) + 1
+            raise HTTPException(429, f"密码错误次数过多，请 {max(1, wait)} 秒后再试")
+
+
+def _login_throttle_fail(key: str) -> None:
+    now = time.monotonic()
+    with _login_fails_lock:
+        if key not in _login_fails and len(_login_fails) >= _LOGIN_FAIL_MAX_KEYS:
+            _login_prune_locked(now)
+            if len(_login_fails) >= _LOGIN_FAIL_MAX_KEYS:
+                _login_fails.pop(next(iter(_login_fails)), None)
+        hits = [t for t in _login_fails.get(key, ()) if now - t < _LOGIN_FAIL_WINDOW]
+        hits.append(now)
+        _login_fails[key] = hits
+
+
+def _login_throttle_reset(key: str) -> None:
+    with _login_fails_lock:
+        _login_fails.pop(key, None)
 
 
 async def _job_token_refresh():
@@ -1240,7 +1313,7 @@ async def lifespan(app: FastAPI):
         logger.warning("[bot] 退出时轮询状态落库失败（不影响停止）：%s", exc)
 
 
-app = FastAPI(title="Ya-TG", version="2.1.68", lifespan=lifespan)
+app = FastAPI(title="Ya-TG", version="2.1.69", lifespan=lifespan)
 ADMIN = [Depends(check_admin)]
 # 分享中心 v2：所有端点走后台会话鉴权；前端只做管理入口。
 app.include_router(share_center_v2.router, prefix="/api/sc", dependencies=ADMIN)
@@ -1251,7 +1324,7 @@ app.include_router(tg_stats_api.router, prefix="/api/sc", dependencies=ADMIN)
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "timezone": "Asia/Shanghai", "version": "2.1.68", "app": "Ya-TG"}
+    return {"ok": True, "timezone": "Asia/Shanghai", "version": "2.1.69", "app": "Ya-TG"}
 
 
 @app.exception_handler(PoolTimeoutError)
@@ -1281,13 +1354,21 @@ class AdminLoginInput(BaseModel):
 
 
 @app.post("/api/auth/login")
-def admin_login(p: AdminLoginInput):
-    """用管理员密码换取会话 token。浏览器只存 token，不再永久保存明文密码。"""
+def admin_login(p: AdminLoginInput, request: Request):
+    """用管理员密码换取会话 token。浏览器只存 token，不再永久保存明文密码。
+
+    v2.1.69：接上失败限流。**正确的密码在任何情况下都能登录**（成功后立即清零），
+    只有「同一来源短时间内连续输错」才会被挡——这正是要防的在线暴力枚举。
+    """
     import hmac
     if (settings.admin_password or "").strip().lower() in _WEAK_ADMIN_PASSWORDS:
         raise HTTPException(503, "请先在 .env 设置强 ADMIN_PASSWORD（当前为占位符/弱口令）")
+    key = _login_client_key(request)
+    _login_throttle_check(key)
     if not hmac.compare_digest(str(p.password or ""), settings.admin_password):
+        _login_throttle_fail(key)
         raise HTTPException(401, "管理密码错误")
+    _login_throttle_reset(key)
     token = admin_session.create()
     return {"ok": True, "token": token, "idle_seconds": admin_session.idle_seconds()}
 
@@ -1412,7 +1493,7 @@ async def auth_webqr_start(db: Session = Depends(get_db)):
         db.commit()
         return data
     except guangya_auth.AuthError as exc:
-        raise HTTPException(400, str(exc))
+        raise HTTPException(400, _safe_error_text(exc))
 
 
 @app.post("/api/auth/webqr/poll", dependencies=ADMIN)
@@ -1421,7 +1502,7 @@ async def auth_webqr_poll(db: Session = Depends(get_db)):
     try:
         return await guangya_auth.poll_webqr(db)
     except guangya_auth.AuthError as exc:
-        raise HTTPException(400, str(exc))
+        raise HTTPException(400, _safe_error_text(exc))
 
 
 @app.post("/api/auth/refresh", dependencies=ADMIN)
@@ -1432,7 +1513,7 @@ async def auth_refresh(db: Session = Depends(get_db)):
         db.commit()
         return {"ok": True, "status": guangya_auth.status(db)}
     except guangya_auth.AuthError as exc:
-        raise HTTPException(400, str(exc))
+        raise HTTPException(400, _safe_error_text(exc))
 
 
 @app.get("/api/share/status", dependencies=ADMIN)
@@ -1462,7 +1543,7 @@ async def sms_send(payload: _PhoneIn, db: Session = Depends(get_db)):
         db.commit()
         return result
     except guangya_sms.SmsError as exc:
-        raise HTTPException(400, str(exc))
+        raise HTTPException(400, _safe_error_text(exc))
 
 
 @app.post("/api/sms/verify", dependencies=ADMIN)
@@ -1473,7 +1554,7 @@ async def sms_verify(payload: _CodeIn, db: Session = Depends(get_db)):
         db.commit()
         return result
     except guangya_sms.SmsError as exc:
-        raise HTTPException(400, str(exc))
+        raise HTTPException(400, _safe_error_text(exc))
 
 
 @app.post("/api/sms/refresh", dependencies=ADMIN)
@@ -1484,7 +1565,7 @@ async def sms_refresh(db: Session = Depends(get_db)):
         db.commit()
         return {"ok": True, "status": guangya_sms.status(db)}
     except guangya_sms.SmsError as exc:
-        raise HTTPException(400, str(exc))
+        raise HTTPException(400, _safe_error_text(exc))
 
 
 @app.get("/api/auth/openapi/verify", dependencies=ADMIN)
@@ -1507,7 +1588,7 @@ async def verify_openapi(db: Session = Depends(get_db)):
                     "root_items": len(items),
                     "message": f"光鸭网页端连接正常（{'扫码' if is_webqr else '短信'}登录），可扫描与建分享"}
         except Exception as exc:
-            raise HTTPException(502, f"网页端连接失败：{exc}")
+            raise HTTPException(502, f"网页端连接失败：{_safe_error_text(exc)}")
     try:
         info = await GuangYaOpenAPI(db).get_user_info()
         return {"ok": True, "channel": "openapi", "user_id": info.get("userId", ""),
@@ -1517,9 +1598,9 @@ async def verify_openapi(db: Session = Depends(get_db)):
             raise HTTPException(400, "官方 OpenAPI 缺少开放平台应用 ID（x-client-id）。"
                                      "普通用户用短信登录即可，无需此接口；若坚持官方 Device/PKCE 授权，"
                                      "需到光鸭开放平台申请应用并配置 GUANGYA_CLIENT_ID。")
-        raise HTTPException(502, str(exc))
+        raise HTTPException(502, _safe_error_text(exc))
     except Exception as exc:
-        raise HTTPException(502, str(exc))
+        raise HTTPException(502, _safe_error_text(exc))
 
 
 # ---------- 扫描 ----------
@@ -3598,20 +3679,29 @@ def mirror_level_detail(level: str, scope: str, limit: int = 200,
         select(MirrorMedia.id, MirrorMedia.title_standard)).all()}
     out: list[dict] = []
     if level == "work":
+        # v2.1.69（等价优化）：原来 `files` 在循环里逐作品 `db.query(...).count()`，
+        # limit=500 时最多 500 次往返；`failed` 另用一次 group by。现在合成一次
+        # group by 同时取「该作品文件总数」与「失败数」——两条谓词与原来逐字相同
+        # （总数=按 media_id 计数，失败数=再叠 status=='failed'），只少了几百次往返。
+        file_counts: dict[int, int] = {}
         failed_counts: dict[int, int] = {}
-        for mid, cnt in db.execute(
-                select(MirrorFile.media_id, func.count(MirrorFile.id))
-                .where(MirrorFile.status == "failed")
+        for mid, total_n, failed_n in db.execute(
+                select(MirrorFile.media_id,
+                       func.count(MirrorFile.id),
+                       func.sum(case((MirrorFile.status == "failed", 1), else_=0)))
                 .group_by(MirrorFile.media_id)).all():
-            failed_counts[int(mid)] = int(cnt)
+            if mid is None:
+                # media_id 为空的行不属于任何作品，原来逐条 count 也永远不会命中。
+                continue
+            file_counts[int(mid)] = int(total_n or 0)
+            failed_counts[int(mid)] = int(failed_n or 0)
         for m in rows:
             out.append({"id": m.id, "title": m.title_standard,
                         "mirror_name": m.title_mirror or "",
                         "category_path": getattr(m, "category_path", "") or "",
                         "status_label": _media_status_label(m.status),
                         "english_title": getattr(m, "english_title", "") or "",
-                        "files": db.query(MirrorFile).filter(
-                            MirrorFile.media_id == m.id).count(),
+                        "files": file_counts.get(int(m.id), 0),
                         "failed_files": failed_counts.get(int(m.id), 0)})
     elif level == "dir":
         for d in rows:
@@ -4640,11 +4730,20 @@ def process_change_events(db: Session, *, publish: bool = True) -> dict:
         logger.info("[share] 冲突策略为「存量排期优先」，拦截 %d 条追更事件（不建任务、不计账）",
                     len(events))
         return stats
-    grouped: dict[str, list[Resource]] = {}
-    for r in db.scalars(select(Resource)).all():
-        grouped.setdefault(work_group_key(r), []).append(r)
+    # v2.1.69（等价优化）：原来为了给事件找成员，把**整张 resources 表**实例化成 ORM
+    # 实体（真机 27462 行 × 约 5 KiB ≈ +120 MiB 峰值），而这批事件通常只涉及几部作品。
+    # 改成两段式：先一次列投影建「作品键 → id」索引，再只对事件命中的作品按 id 取实体。
+    # 分组内容、成员顺序、代表资源判定与原来完全一致（索引按原行序构建并还原）。
+    _member_ids = _work_member_index(db)
+    _members_cache: dict[str, list[Resource]] = {}
+
+    def _members_of(key: str) -> list[Resource]:
+        if key not in _members_cache:
+            _members_cache[key] = _work_members_by_key(db, _member_ids, key)
+        return _members_cache[key]
+
     for ev in events:
-        members = grouped.get(ev.work_key, [])
+        members = _members_of(ev.work_key)
         if not members:
             stats["skipped"] += 1
             continue
@@ -4982,11 +5081,6 @@ def resources(q: str = "", limit: int = 100, media_type: str = "",
             # 前端手动修正窗口用这几个字段预填，避免拿 B 库英文名去搜。
             "source_title", "source_name", "source_tmdb_id", "source_media_type"]
     return [{k: getattr(x, k) for k in keys} for x in db.scalars(stmt).all()]
-
-
-def _normalize_work_name(s: str) -> str:
-    """兼容旧引用；v0.7.1 起实现统一收在 utils，供 main / publisher 共用。"""
-    return normalize_work_name(s)
 
 
 def _series_group_key(x: Resource) -> str:
@@ -5468,6 +5562,8 @@ async def batch_library(p: BatchLibraryInput, db: Session = Depends(get_db)):
         raise HTTPException(400, "finish 仅支持 ended / returning / 空串(清空) / auto(恢复自动)")
     ok = fail = 0
     errors: list[str] = []
+    # v2.1.69：set_finish 的作品成员索引，整批只建一次（懒建，其它 action 不付代价）。
+    _member_index: dict[str, list[int]] | None = None
     for rid in p.ids:
         x = db.get(Resource, rid)
         if not x:
@@ -5477,9 +5573,15 @@ async def batch_library(p: BatchLibraryInput, db: Session = Depends(get_db)):
             if action == "set_finish":
                 # v0.8.0：完结剧识别有误时手动修正。按整部作品同步所有单集，
                 # 并锁定状态，避免下次扫描/TMDB 回填又把人工判断改回去。
+                #
+                # v2.1.69（等价优化）：这一行原来在 `for rid in p.ids` 的**循环体内**
+                # 执行 `select(Resource).all()` 再按作品键筛——选 N 部就是 N 遍 2.7 万行
+                # 全表实体化（O(n²)，批量勾选几十部时直接把内存顶穿）。作品键只依赖
+                # 扫描阶段字段、本次操作也不改这些字段，因此整批复用同一份投影索引。
+                if _member_index is None:
+                    _member_index = _work_member_index(db)
                 key = work_group_key(x)
-                targets = [r for r in db.scalars(select(Resource)).all()
-                           if work_group_key(r) == key] or [x]
+                targets = _work_members_by_key(db, _member_index, key) or [x]
                 if p.finish == "auto":
                     for r in targets:
                         r.finish_status, r.finish_locked = "", False
@@ -5722,6 +5824,38 @@ def _resource_light_rows(db: Session) -> list:
     from types import SimpleNamespace
     stmt = select(*_RESOURCE_LIGHT_COLS)
     return [SimpleNamespace(**dict(r._mapping)) for r in db.execute(stmt)]
+
+
+def _work_member_index(db: Session) -> dict[str, list[int]]:
+    """v2.1.69：作品键 → 资源 id 列表，一次列投影扫全库。
+
+    「按作品键圈定成员」是资源库/推送链路上最高频的一步。以前有三种写法：
+    循环里 `select(Resource)` 全表实例化（batch_library 的 set_finish 甚至放在
+    **逐 id 的循环体内**，选中 N 部就是 N 遍 2.7 万行实体 → O(n²)）、
+    以及先取实体再算键。这里统一成「投影算键 + 只在需要时按 id 取实体」。
+
+    返回的 id 顺序与 `select(Resource)` 的行序一致，因此由它还原出的成员列表
+    顺序与原写法逐项相同（代表资源的「取第一个满足条件的成员」不受影响）。
+    """
+    idx: dict[str, list[int]] = {}
+    for s in _resource_light_rows(db):
+        idx.setdefault(_work_key(s), []).append(int(s.id))
+    return idx
+
+
+def _work_members_by_key(db: Session, index: dict[str, list[int]],
+                         key: str) -> list[Resource]:
+    """按 `_work_member_index` 的索引取某作品的真实资源实体（保持原行序）。
+
+    只在确实要写字段（改完结状态 / 建队列 / 复选代表资源）时才调用——
+    实体加载是有代价的，能只读判据的地方应当继续用投影。
+    """
+    ids = index.get(key) or []
+    if not ids:
+        return []
+    rows = db.scalars(select(Resource).where(Resource.id.in_(ids))).all()
+    by_id = {int(r.id): r for r in rows}
+    return [by_id[i] for i in ids if i in by_id]
 
 
 def _push_gate_passed(db: Session, x: Resource) -> bool:
@@ -6161,18 +6295,22 @@ def _recheck_gated_push(db: Session) -> int:
         if decoupled:
             # 分享中心 v2 自带按分钟重试，这里不重复入队。
             return 0
-        rows = list(db.scalars(select(Resource)).all())
-        if not rows:
+        # v2.1.69（等价优化）：原为 `select(Resource)` 全表实体化（真机 27462 行）。
+        # 本函数每次改名批次后都会跑一遍，全实体加载属于纯浪费。改成先建「作品键 →
+        # id」投影索引，过滤掉已入队的作品后再按 id 取实体——真正需要实体的只有
+        # 「尚未入队、且门禁可能已通过」的那几部。
+        index = _work_member_index(db)
+        if not index:
             return 0
-        groups: dict[str, list[Resource]] = {}
-        for res in rows:
-            groups.setdefault(_work_key(res), []).append(res)
         # 已入队的作品一律跳过（QueueItem 存在即视为已进推送流程，含已取消的——
         # 用户主动取消过的不该被补偿重新推出去）。
         queued_ids = {int(i) for i in db.scalars(select(QueueItem.resource_id)).all() if i}
         enqueued = 0
-        for wk, members in groups.items():
-            if any(int(getattr(m, "id", 0) or 0) in queued_ids for m in members):
+        for wk, member_ids in index.items():
+            if any(mid in queued_ids for mid in member_ids):
+                continue
+            members = _work_members_by_key(db, index, wk)
+            if not members:
                 continue
             # 代表资源：必须已识别且有海报（与 _enqueue_ready 的前置一致）。
             rep = None
@@ -7629,8 +7767,16 @@ _TG_EXTRA_KEYS = {
 @app.get("/api/tg/extra-config", dependencies=ADMIN)
 def tg_extra_config_get(db: Session = Depends(get_db)):
     """v0.9.2：推送模式统一为「由 Bot 推送」——频道/群聊都作为一条 Channel，
-    走同一 token + chat_id 路径。旧值（channel/custom_bot_group）归一回显为 bot_channel。"""
+    走同一 token + chat_id 路径。旧值（channel/custom_bot_group）归一回显为 bot_channel。
+
+    v2.1.69（安全低危收口）：`custom_bot_token` **不再明文回显**。
+    该键自 v0.9.2 起已不参与任何发送，保存时也一律清空（见下方 save 分支），
+    但存量库可能还留着旧值——接口把它原样吐给前端等于把 bot token 送到浏览器。
+    现在固定回空串，并额外给出 `custom_bot_token_set` 供页面判断「历史上配过」。
+    """
     out = {k: runtime_config.get(db, key) for k, key in _TG_EXTRA_KEYS.items()}
+    out["custom_bot_token_set"] = bool(str(out.get("custom_bot_token") or "").strip())
+    out["custom_bot_token"] = ""
     out["push_mode"] = "bot_channel"  # 唯一口径：由 Bot 推送（频道/群聊统一）
     return out
 
@@ -7651,8 +7797,12 @@ def tg_extra_config_save(p: TgExtraConfigInput, db: Session = Depends(get_db)):
     add_audit(db, "tg_extra_config_saved", target_type="config",
               detail=json_dumps({"push_mode": "bot_channel", "link_style": p.link_style}))
     db.commit()
-    return {"ok": True, **{k: runtime_config.get(db, key) for k, key in _TG_EXTRA_KEYS.items()},
-            "push_mode": "bot_channel"}
+    # v2.1.69：响应同样不回显 token（保存分支已把它写成空串，这里再兜一层，
+    # 避免将来有人改了保存逻辑就顺手把凭据又吐出去）。
+    _out = {k: runtime_config.get(db, key) for k, key in _TG_EXTRA_KEYS.items()}
+    _out["custom_bot_token"] = ""
+    _out["push_mode"] = "bot_channel"
+    return {"ok": True, **_out}
 
 
 class RewardConfigInput(BaseModel):

@@ -124,6 +124,13 @@ def _clear_module_caches():
         _bl._captcha_sessions.clear()
     except Exception:
         pass
+    # v2.1.69：登录失败限流是模块级内存态（按来源 IP 记失败次数）。不清会让
+    # 「前面某个用例连输错几次」把后面正常登录的用例挡成 429 —— 典型的跨用例假红。
+    try:
+        from app import main as _main_t
+        _main_t._login_fails.clear()
+    except Exception:
+        pass
     yield
     try:
         from app import main as _main

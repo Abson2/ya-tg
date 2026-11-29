@@ -154,6 +154,28 @@ _UPSTREAM_INTERNAL_RE = re.compile(
     r")", re.I)
 
 
+# v2.1.69：错误文本里的凭据必须抹掉再展示。
+# 场景：httpx 的异常会把**完整请求 URL**（含 access_token / api_key 查询串）拼进
+# str(exc)，第三方 SDK 也会原样带上响应体；这些文本会经接口响应回到管理端页面。
+_SECRET_IN_TEXT = re.compile(
+    r"(?i)\b(access_token|refresh_token|api_key|apikey|client_secret|bot_token|"
+    r"token|password|secret)\b\s*[=:]\s*[\"']?([^\s&\"',;)\]}]+)")
+_BEARER_IN_TEXT = re.compile(r"(?i)\b(bearer|bot)\s+[A-Za-z0-9._\-]{8,}")
+
+
+def scrub_secrets(text: str, limit: int = 300) -> str:
+    """抹掉文本里的凭据并截断长度。**不改变「说了什么事」**。
+
+    与 `scrub_upstream_internals` 互补：那个去上游内部标识（接口路径/服务名），
+    这个去 secret 值（token / api_key / password）。两处都是「展示前」必过。
+    """
+    out = _SECRET_IN_TEXT.sub(lambda m: f"{m.group(1)}=***", str(text or ""))
+    out = _BEARER_IN_TEXT.sub(lambda m: f"{m.group(1)} ***", out)
+    if len(out) > limit:
+        out = out[:limit] + "…"
+    return out
+
+
 def scrub_upstream_internals(text: str) -> str:
     """把上游服务的内部标识从「要展示给用户的文本」里抹掉。
 
