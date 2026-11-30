@@ -270,13 +270,17 @@ def test_source_gone_respects_max():
 
 
 # ===========================================================================
-# 4. 开关默认关闭（dry-run 优先）
+# 4. 开关默认值（v2.1.71 口径反转）
 # ===========================================================================
-def test_switches_default_off():
+def test_switches_default_on_in_full_mirror():
+    """v2.1.70 曾默认 false（dry-run）；v2.1.71 真机确认完全镜像模式下
+    B 比 A 多 0.5t（222 个旧版本孤儿），用户拍板「换版本即删旧文件」，
+    两开关改默认 true——但仍受 mirror_mode=full + complete + anomaly 三闸约束。
+    本测试跟随当前口径；历史背景保留在 docstring。"""
     from app import runtime_config
     for key in ("mirror_purge_extra_versions", "mirror_purge_source_gone"):
         assert key in runtime_config.DEFAULTS, f"{key} 未注册 → 页面改不了"
-        assert runtime_config.DEFAULTS[key][1] == "false", f"{key} 默认必须是 dry-run"
+        assert runtime_config.DEFAULTS[key][1] == "true", f"{key} 默认应为 true（完全镜像自动回收）"
     for key in ("mirror_purge_extra_versions_max", "mirror_purge_source_gone_max"):
         assert key in runtime_config.DEFAULTS
 

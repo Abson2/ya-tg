@@ -244,28 +244,36 @@ DEFAULTS: dict[str, tuple[str, str]] = {
     # 但以 mirror_mode 为准；full 即等价于"允许删 B 库"。
     "mirror_mode": ("mirror_mode", "full"),
     # ------------------------------------------------------------------------
-    # v2.1.70：A 库已不存在的多余文件清理。两套独立判据，**默认都只统计不删**
-    # （dry-run），先让用户看到清单再决定动手；真删还要同时满足 mirror_mode=full
-    # 与 A 树完整（complete=True）。
+    # v2.1.70：A 库已不存在的多余文件清理。两套独立判据。
+    #
+    # v2.1.71 口径反转：真机实测（2026-11-30）完全镜像模式下 B 库比 A 库多 0.5t，
+    # 根因是「A 已删源、B 留旧版本」的三不管文件（仙逆 E166 等 222 个）。
+    # 用户拍板「换版本即删旧文件」，故两开关默认 true：完全镜像模式下自动回收。
+    # 但真删仍要同时满足 mirror_mode=full 与 A 树完整（complete=True）两道总闸，
+    # 且每套都有 anomaly 护栏（疑似枚举异常时一条都不删）。半镜像模式下恒不删。
+    # 非完全镜像 / 想先观察的用户可显式设 false 退回 dry-run（只统计不删）。
     #
     #   mirror_purge_extra_versions
     #     B 库「同集多版本」：同一集留了两份，一份是台账认的正主，另一份是改名前的
     #     旧压制/旧版本残留（体积通常更小），A 库只剩一份、已无对应源。
     #     C 类要整部作品消失才动、A 类只判「B 少」，两边都不覆盖它 → 永久占盘。
     #     判定还要求「台账里该集确有可用正主且该正主实存于 B 库」，缺一条只进清单。
+    #     v2.1.71 护栏改用「配对成功率>=80%」替代旧的「占比>50%整部跳过」——
+    #     旧护栏把繁华落尽 66/100=66% 的真实多版本误判成异常，永远清不掉。
     #   mirror_purge_extra_versions_max
-    #     单部作品单轮最多删几个多余文件（默认 20），防止一次误判批量伤盘。
+    #     单部作品单轮最多删几个多余文件（默认 100，v2.1.70 的 20 太慢：仙逆一部
+    #     就有 84 个，要 5 轮；100 让一部一轮清完，仍受正主实存护栏约束）。
     #   mirror_purge_source_gone
     #     A 库源文件已删、台账行却仍标 synced 的清理。此前这条永远没人管：
     #     C 类只管整部消失，这类行就一直挂着，B 库文件也一直留着。
     #   mirror_purge_source_gone_max
     #     单轮最多清多少行（默认 200）。
-    # 两道护栏与开关无关、始终生效：候选占参与判定行数三成以上（源已删）或
-    # 多余文件占实存过半（同集多版本）时判「疑似枚举异常」，本轮一条都不删。
+    # 两道护栏与开关无关、始终生效：源已删候选占参与判定行数三成以上，或
+    # 同集多版本配对成功率不足八成且占比过半时判「疑似枚举异常」，本轮一条都不删。
     # ------------------------------------------------------------------------
-    "mirror_purge_extra_versions": ("mirror_purge_extra_versions", "false"),
-    "mirror_purge_extra_versions_max": ("mirror_purge_extra_versions_max", "20"),
-    "mirror_purge_source_gone": ("mirror_purge_source_gone", "false"),
+    "mirror_purge_extra_versions": ("mirror_purge_extra_versions", "true"),
+    "mirror_purge_extra_versions_max": ("mirror_purge_extra_versions_max", "100"),
+    "mirror_purge_source_gone": ("mirror_purge_source_gone", "true"),
     "mirror_purge_source_gone_max": ("mirror_purge_source_gone_max", "200"),
     # ------------------------------------------------------------------------
     # v2.1.7 #241：Telegram 阅读量采集（MTProto 接入）

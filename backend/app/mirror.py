@@ -1375,7 +1375,8 @@ async def reconcile_mappings_prepass(db: Session, rule: MirrorRule, nodes: dict,
                     _xv_stat = prepass.setdefault("extra_version", {
                         "files_total": 0, "extra": 0, "candidates": 0, "no_ep": 0,
                         "unresolved": 0, "anomaly": 0, "truncated": 0,
-                        "removed": 0, "failed": 0, "dry_run": True})
+                        "removed": 0, "failed": 0, "dry_run": True,
+                        "max_pairing_rate": 0.0, "max_extra_ratio": 0.0})
                     if prepass["extra_version"]["files_total"] == 0:
                         _xv_stat["dry_run"] = not _xv_can_delete
                     elif _xv_can_delete:
@@ -1383,6 +1384,11 @@ async def reconcile_mappings_prepass(db: Session, rule: MirrorRule, nodes: dict,
                     for _k in ("files_total", "extra", "candidates", "no_ep",
                                "unresolved", "truncated"):
                         _xv_stat[_k] += _xv[_k]
+                    # 观测用：记录本轮最高的配对成功率 / 占比，验证护栏是否按新口径生效
+                    _xv_stat["max_pairing_rate"] = max(
+                        _xv_stat["max_pairing_rate"], _xv.get("pairing_rate", 0.0))
+                    _xv_stat["max_extra_ratio"] = max(
+                        _xv_stat["max_extra_ratio"], _xv.get("extra_ratio", 0.0))
                     if _xv["anomaly"]:
                         _xv_stat["anomaly"] += 1
                         logger.info("[mirror1.1] 多余版本跳过 %s：%s", wk,
@@ -3479,12 +3485,18 @@ def _plan_extra_version_purge(b_items: list[dict], rows: list, a_file_ids: set[s
          而眼前这份才是真身」。台账失效时删掉眼前这份就是把唯一副本删了。
       4. 通过上面三条才判为旧版本残留。
 
-    护栏：`extra / 实存 > 50%` 且 `extra > 20` 时整部跳过（`anomaly=True`），
-    那更像列目录出错或台账大面积没回填，不是真的多出这么多份。
+    护栏（v2.1.71 修正）：旧版用 `extra / 实存 > 50% 且 extra > 20` 整部跳过，
+    真机把它用错了——繁华落尽 66/100=66% 全是「A 已删源、B 留旧版本」的真实
+    多版本，被这条护栏误判成列目录异常而永远清不掉（111.7GiB）。
+    改成**配对成功率**：只要 extra 里能解析集号、且每集都配到「台账正主实存」
+    的比例 >= 0.8，就判定为真实多版本（占比再高也清）；反之（大面积配不上
+    正主）才是台账没回填 / 列目录出错，整部跳过。这条护栏防的是「把唯一副本
+    当旧版本删」，与正主实存判据双重保险。
     """
     out: dict = {"files_total": 0, "extra": 0, "candidates": 0, "to_delete": [],
                  "unresolved": [], "no_ep": 0, "anomaly": False,
-                 "skipped_reason": "", "truncated": 0}
+                 "skipped_reason": "", "truncated": 0, "pairing_rate": 0.0,
+                 "extra_ratio": 0.0}
     items = [it for it in (b_items or []) if str(it.get("fileId") or "")]
     out["files_total"] = len(items)
     if not items:
@@ -3496,12 +3508,8 @@ def _plan_extra_version_purge(b_items: list[dict], rows: list, a_file_ids: set[s
     b_ids = {str(it["fileId"]) for it in items}
     extra = [it for it in items if str(it["fileId"]) not in ledger_ids]
     out["extra"] = len(extra)
+    out["extra_ratio"] = round(len(extra) / len(items), 4) if items else 0.0
     if not extra:
-        return out
-
-    if len(extra) > 20 and len(extra) * 2 > len(items):
-        out["anomaly"] = True
-        out["skipped_reason"] = "多余文件占比过半，疑似列目录异常或台账未回填"
         return out
 
     # 台账里有「可用正确版本」的集号索引：必须源文件仍在 A 库、且 target 实存于 B 库。
@@ -3519,6 +3527,26 @@ def _plan_extra_version_purge(b_items: list[dict], rows: list, a_file_ids: set[s
             if key[1] is not None:
                 ledger_ep.setdefault(key, tid)
                 break
+
+    # 先算全部配对情况（不受 max_delete 限制），据此定护栏，再截断到上限。
+    paired = 0
+    for it in extra:
+        key = _episode_key(_dir_name(it))
+        if key[1] is not None and ledger_ep.get(key):
+            paired += 1
+    with_ep = sum(1 for it in extra if _episode_key(_dir_name(it))[1] is not None)
+    # 配对成功率分母 = 能解析集号的 extra；一个都解析不出时不误放行。
+    rate = (paired / with_ep) if with_ep else 0.0
+    out["pairing_rate"] = round(rate, 4)
+    MIN_PAIRING_RATE = 0.8
+    # 触发条件：extra 数量异常多（>20 且占比过半）**且**配对成功率不足，
+    # 才判为「列目录异常 / 台账大面积没回填」。配对成功率高 = 真实多版本，放行。
+    if len(extra) > 20 and len(extra) * 2 > len(items) and rate < MIN_PAIRING_RATE:
+        out["anomaly"] = True
+        out["skipped_reason"] = (
+            f"多版本占比过半({out['extra_ratio']:.0%})且配对成功率不足"
+            f"({rate:.0%})，疑似列目录异常或台账未回填")
+        return out
 
     for it in extra:
         fid = str(it["fileId"])
