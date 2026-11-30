@@ -6,6 +6,60 @@
 
 > 文档分工：`README.md` 只讲功能、部署与使用；逐版本的变更与修复细节统一写在这里，不写进 README。
 
+## v2.1.72 (2026-11-30)
+
+> 热修：v2.1.70 引入、v2.1.71 继承的**致命 bug** —— 多余版本真删功能从上线起
+> 一个文件都没删成。用户升级 v2.1.71 重启后发现日志只有一条
+> `多余版本判定异常：unsupported operand type(s) for +=: 'int' and 'list'`，
+> 仙逆等作品重复集纹丝不动。本版只修这一处，不动判据/开关/护栏/页面。
+
+### 一、事故现场（线上只读实测，2026-11-30 16:3x）
+- 线上 `/api/health` = v2.1.71，容器 healthy；两清理开关 runtime_config 实测均为 true，
+  `mirror_mode=full`、`mirror_prepass_enabled=true`。镜像轮确实在跑：
+  `last_run` 从 08:53 UTC 前一轮推进到 08:35→（补跑）→ 已更新，`last_status=success`。
+- 但近 60 分钟镜像日志里 `[mirror1.1]` 清理标记只有 1 条，且是异常：
+  `[mirror1.1] 多余版本判定异常（不阻断同步）work:蜘蛛侠崭新之日：`
+  `unsupported operand type(s) for +=: 'int' and 'list'`。
+- 结论：自动清理的“触发”没问题，是”执行”环节一进判定就崩，被 except 吞成
+  “不阻断同步”，所以 v2.1.70/.71 两版的 B 库多 0.5t 治理实际零效果。
+
+### 二、根因（一行类型错配，藏了两版）
+- `_plan_extra_version_purge()` 返回的 `out["unresolved"]` 是**明细 dict 列表**
+  （`[]` 初始化 + `.append({file_id,name,size,reason})`）。
+- prepass 累加器 `_xv_stat["unresolved"]` 是 **int 计数口径**（初始化为 0，
+  供看板显示“无法判定的条目数”）。
+- v2.1.70 在 `for _k in ("files_total","extra","candidates","no_ep",
+  "unresolved","truncated"): _xv_stat[_k] += _xv[_k]` 这条循环里把 unresolved
+  一并 `+=`，等于 `0 += [{...}, ...]` → `TypeError: int + list`。
+- 该循环位于真正删除动作 `await api.delete_files(_ids)` **之前**，异常被外层
+  `except Exception` 吞成“不阻断同步”并 `continue` 到下一部 → 任何一部只要有
+  extra 文件，就永远走不到删除。v2.1.70 默认 false 时无人察觉，v2.1.71 开真删后
+  问题暴露为“开关开了却一个都不删”。
+
+### 三、修复（一处）
+- `mirror.py` prepass 累加：把 `unresolved` 从 `+=` 循环里摘出，改为
+  `_xv_stat["unresolved"] += len(_xv["unresolved"])`，保持 prepass 的 int 计数口径；
+  其余字段累加不变。判据、护栏、开关、删除动作、总闸一字未动。
+
+### 四、验证（反证做过）
+- 新增 `tests/test_v2172_unresolved_purge_crash.py`（4 项）：
+  ① 旧写法 `int += list` 必抛 TypeError（复刻线上那条异常）；
+  ② 修复后按 len 累加不崩、计数口径正确；
+  ③ 源码锚点确认 unresolved 不再混进 `+=` 循环、且 len 累加行在删除动作之前；
+  ④ 端到端：有 extra + unresolved 的作品能产出 to_delete 且累加不抛异常。
+- **反证**：把源码临时改回旧的 `+=` 写法 → 2 项守护测试立刻变红（源码锚点 +
+  删除可达性），还原后复绿。
+- 全量 **2563 passed**（v2.1.71 为 2559，新增 4 项正好对上）；
+  前端 `npm run build` 通过，产物含 v2.1.72。
+
+### 五、部署
+- 升级：改 `IMAGE_TAG=v2.1.72` 重建容器。回滚 `IMAGE_TAG=v2.1.71`。
+- 重建后下一轮镜像同步（或启动补跑）即可真正开删，无需再改任何开关。
+- 观察点：日志出现 `[mirror1.1] 多余版本已删 <作品>：N 个文件`，且不再出现
+  `多余版本判定异常`；`prepass.extra_version.removed > 0`。
+- 安全不变：真删仍受 `mirror_mode=full` + 完整 A 树 + 非 anomaly 三闸；
+  配对成功率护栏照旧防误删唯一副本；显式设开关 false 仍可退回 dry-run。
+
 ## v2.1.71 (2026-11-30)
 
 > 彻底解决 v2.1.70 遗留的「B 库多 0.5t」：**止血 + 防复发一起做**。

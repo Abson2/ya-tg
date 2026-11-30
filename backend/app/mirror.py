@@ -1382,8 +1382,15 @@ async def reconcile_mappings_prepass(db: Session, rule: MirrorRule, nodes: dict,
                     elif _xv_can_delete:
                         _xv_stat["dry_run"] = False
                     for _k in ("files_total", "extra", "candidates", "no_ep",
-                               "unresolved", "truncated"):
+                               "truncated"):
                         _xv_stat[_k] += _xv[_k]
+                    # v2.1.72 修 bug：_plan_extra_version_purge 返回的 unresolved
+                    # 是「明细 dict 列表」，而 prepass 的 unresolved 是 int 计数口径。
+                    # v2.1.70 引入时把 unresolved 也塞进上面的 `+=` 循环，等于
+                    # `0 += [ {...}, ... ]` → TypeError，且在下面删除动作之前抛出，
+                    # 被本函数外层 except 吞成「不阻断同步」——结果是 v2.1.70/.71
+                    # 的多余版本真删从未真正执行过，一个文件都没删。这里改为累加条数。
+                    _xv_stat["unresolved"] += len(_xv["unresolved"])
                     # 观测用：记录本轮最高的配对成功率 / 占比，验证护栏是否按新口径生效
                     _xv_stat["max_pairing_rate"] = max(
                         _xv_stat["max_pairing_rate"], _xv.get("pairing_rate", 0.0))
