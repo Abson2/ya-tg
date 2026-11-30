@@ -6,6 +6,66 @@
 
 > 文档分工：`README.md` 只讲功能、部署与使用；逐版本的变更与修复细节统一写在这里，不写进 README。
 
+## v2.1.75 (2026-11-30)
+
+> v2.1.74 升级后**清理确实生效**——仙逆 218 个多余版本被真删（审计 files 26240→26022，
+> B 库体积与 A 库差从 0.5T 收敛到 0.1T 内）。但线上验证时发现「删了却看不到」：
+> docker logs 零条删除日志、审计与页面都没有 removed 数字、resources 台账行残留导致
+> 每轮重复候选。本版专治这三项**可观测性 / 残留**问题，不动清理判据、不新增开关。
+
+### 一、事故现场（线上只读实测，2026-11-30 18:13-18:19）
+- `/api/health` = 2.1.74，三闸全开（mirror_mode=full / purge_extra_versions=true /
+  max=100 / source_gone=true / prepass_enabled=true）。
+- 仙逆季目录 `1972326710110773328` 实列 **169** 条（与 A 库 169 一致），旧 AAC
+  `1972326725331632152` 不在、新 DDP `1974149369337790498` 在，E166 只剩 1 份；
+  此前 252 条→169 条正好少 83，与台账外空态行 83 吻合。
+- 最新 mirror_run 审计（10:19:30 UTC）`files` 26240→**26022**，净减 **218** 个文件，
+  与 v2.1.71 dry-run 清单「218 个剧集配对可删」精确对上。
+- 但 `docker logs | grep mirror1.1` **零条**；审计 detail 只写 media/new/done/unknown/
+  renamed/pipeline；last_message 不回显 removed；resources 仍有 27799 空态行。
+
+### 二、根因：三条观察通道全被堵死
+1. **日志级别**：容器内 root logger = WARNING、handlers=[]、app.mirror effective=WARNING；
+   清理成功那行用 `logger.info("[mirror1.1] 多余版本已删…")`，INFO 被级别直接过滤，
+   `docker logs` 永远看不到。删除发生但日志零条。
+2. **审计 / 页面不回显**：mirror_run 审计 detail 与 last_message 都不含
+   `extra_version.removed` / `resources_orphan_purge.removed`，删了也没有项目内数字记录。
+3. **台账行残留**：v2.1.74 删除只调 `api.delete_files`，不回写 resources 行；这些
+   「文件已删、行还在且 clean_state=''」的条目下一轮又被 `_resources_orphan_candidates`
+   当候选，每轮白列举（安全但浪费）。
+
+### 三、实现（三项，均不动清理判据 / 开关）
+1. **审计 + 页面回显**：mirror_run 审计 detail 新增 `purge` 段（extra_removed /
+   resources_orphan_removed / source_gone_removed / resources_marked / dry_run）；
+   last_message 新增「已清理多余版本 N 个文件」，dry-run 时回显候选部数避免「啥都没发生」错觉。
+2. **日志升 warning**：两处「多余版本已删」（主循环 extra_version + 资源清单定位）
+   `logger.info` → `logger.warning`，root=WARNING 下可见；删除低频，日志量可控。
+3. **删后回写台账**：新增 `_mark_resources_purged(db, file_ids)`，删 B 库文件成功后把
+   对应 `clean_state=''` 的 resources 行批量标 `cleaned` + 专门 reason
+   「B库多余版本已删（资源清单定位）」，返回标记条数进统计。顶层 + setdefault 两处
+   stat 均注册 `marked` 字段（吸取 v2.1.73 缺键 KeyError 教训）。
+   - 用 `cleaned` 而非新造 `purged`：全局归档过滤器隐藏 cleaned 行（页面不显示幽灵）；
+     `_resources_orphan_candidates` 只查 `== ''`（自动退出候选）；幽灵目录清理只认
+     `clean_reason like 'B库内容已%'`（本处 reason 以「B库多余版本」开头，不误触）；
+     v2.1.66 归档复活只认 source_name 命中 A 库 live（已删文件 A 库没有，不误复活）。
+
+### 四、验证（反证做过）
+- 新增 `tests/test_v2175_observability_and_purge_mark.py`（10 项）：只标空态台账外行、
+  空输入 no-op、标记后退出候选、reason 不误触幽灵目录、不被 v2.1.66 复活、端到端删除
+  后回写 + marked 统计、审计 detail 含 purge、last_message 回显、日志 warning、版本锁。
+- **反证三轮**：① 把 `_mark_resources_purged` 改成 no-op → 3 项变红（回写 / 退出候选 /
+  端到端）；② 审计 detail 去掉 purge 段 → `test_audit_detail_contains_purge` 变红；
+  ③ 日志降回 info → `test_delete_logs_are_warning` 变红。三次恢复后全绿。
+- 全量 **2584 passed**（v2.1.74 为 2574，新增 10 项正好对上）；前端 build 通过。
+
+### 五、部署
+- 升级：改 `IMAGE_TAG=v2.1.75` 重建容器。回滚 `IMAGE_TAG=v2.1.74`。
+- 本版只改可观测性与台账回写，**不改变清理结果**；存量已删文件对应的 resources 行
+  不会自动回填（v2.1.75 只对「本版之后新删」的行做标记），如需清理历史残留行另行处理。
+- 观察点：删除时 `docker logs` 出现 `[mirror1.1] 多余版本已删 …归档 N 条资源行`；
+  审计 detail 的 `purge.extra_removed` / `resources_marked` > 0；页面 last_message 出现
+  「已清理多余版本 N 个文件」；下一轮 `_resources_orphan_candidates` 候选数下降。
+
 ## v2.1.74 (2026-11-30)
 
 > v2.1.73 的两个 bug 确实修好了（镜像轮跑完、日志 0 异常），但**清理依然没触发**——

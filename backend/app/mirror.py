@@ -1134,6 +1134,7 @@ async def reconcile_mappings_prepass(db: Session, rule: MirrorRule, nodes: dict,
                "extra_version": {"files_total": 0, "extra": 0, "candidates": 0,
                                  "no_ep": 0, "unresolved": 0, "anomaly": 0,
                                  "truncated": 0, "removed": 0, "failed": 0,
+                                 "marked": 0,  # v2.1.75：resources 行归档标记数
                                  "dry_run": True,
                                  # v2.1.72 补：v2.1.71 只在下面 setdefault 的默认值里
                                  # 加了这两个观测键，顶层这里漏了。setdefault 拿到的是
@@ -1145,6 +1146,7 @@ async def reconcile_mappings_prepass(db: Session, rule: MirrorRule, nodes: dict,
                "resources_orphan_purge": {
                    "candidate_works": 0, "candidate_files": 0, "verified": 0,
                    "removed": 0, "failed": 0, "skipped_no_keeper": 0,
+                   "marked": 0,  # v2.1.75：resources 行归档标记数
                    "anomaly": 0, "dry_run": True},
                "skipped": 0}
     stats["prepass"] = prepass
@@ -1386,7 +1388,7 @@ async def reconcile_mappings_prepass(db: Session, rule: MirrorRule, nodes: dict,
                     _xv_stat = prepass.setdefault("extra_version", {
                         "files_total": 0, "extra": 0, "candidates": 0, "no_ep": 0,
                         "unresolved": 0, "anomaly": 0, "truncated": 0,
-                        "removed": 0, "failed": 0, "dry_run": True,
+                        "removed": 0, "failed": 0, "marked": 0, "dry_run": True,
                         "max_pairing_rate": 0.0, "max_extra_ratio": 0.0})
                     if prepass["extra_version"]["files_total"] == 0:
                         _xv_stat["dry_run"] = not _xv_can_delete
@@ -1416,8 +1418,14 @@ async def reconcile_mappings_prepass(db: Session, rule: MirrorRule, nodes: dict,
                         try:
                             await api.delete_files(_ids)
                             _xv_stat["removed"] += len(_ids)
-                            logger.info("[mirror1.1] 多余版本已删 %s：%s 个文件",
-                                        wk, len(_ids))
+                            # v2.1.75：回写 resources 空态行 + 升 warning
+                            _marked = _mark_resources_purged(db, _ids)
+                            _xv_stat["marked"] = int(_xv_stat.get("marked", 0) or 0) + _marked
+                            db.commit()
+                            # root logger=WARNING，info 级清理日志全被吞（实测 218 个
+                            # 文件被删但 docker logs 零条）。删除低频，warning 可控。
+                            logger.warning("[mirror1.1] 多余版本已删 %s：%s 个文件，归档 %s 条资源行",
+                                           wk, len(_ids), _marked)
                         except Exception as exc:
                             _xv_stat["failed"] += 1
                             logger.warning("[mirror1.1] 多余版本删除失败 %s：%s",
@@ -1479,7 +1487,7 @@ async def reconcile_mappings_prepass(db: Session, rule: MirrorRule, nodes: dict,
             _ro_stat = prepass.setdefault("resources_orphan_purge", {
                 "candidate_works": 0, "candidate_files": 0, "verified": 0,
                 "removed": 0, "failed": 0, "skipped_no_keeper": 0,
-                "anomaly": 0, "dry_run": True})
+                "marked": 0, "anomaly": 0, "dry_run": True})
             _ro_do = bool(_extra_delete and complete and _full_all)
             _ro_stat["dry_run"] = not _ro_do
             _ro_cands = _resources_orphan_candidates(db, rule, limit=_ro_limit)
@@ -1511,8 +1519,15 @@ async def reconcile_mappings_prepass(db: Session, rule: MirrorRule, nodes: dict,
                         await api.delete_files(_ids)
                         _ro_stat["removed"] += len(_ids)
                         prepass["extra_version"]["removed"] += len(_ids)
-                        logger.info("[mirror1.1] 多余版本已删 %s：%s 个文件（资源清单定位）",
-                                    str(getattr(_media, "title_standard", "") or ""), len(_ids))
+                        # v2.1.75：回写 resources 空态行，避免下一轮重复候选
+                        _marked = _mark_resources_purged(db, _ids)
+                        _ro_stat["marked"] = int(_ro_stat.get("marked", 0) or 0) + _marked
+                        db.commit()
+                        # v2.1.75：升 warning（root=WARNING，info 被吞，详见主循环同类注释）
+                        logger.warning("[mirror1.1] 多余版本已删 %s：%s 个文件（资源清单定位）"
+                                       "，归档 %s 条资源行",
+                                       str(getattr(_media, "title_standard", "") or ""),
+                                       len(_ids), _marked)
                     except Exception as exc:
                         _ro_stat["failed"] += 1
                         logger.warning("[mirror1.1] 资源清单候选删除失败 %s：%s",
@@ -3336,6 +3351,19 @@ async def sync_rule(db: Session, rule: MirrorRule, *, max_polls: int = 8,
     if int((stats.get("prepass") or {}).get("c_anomaly", 0) or 0):
         rule.last_message += (f" · 疑似 A 库枚举异常：有 {_c_cand} 部作品查不到任何源文件，"
                               "本轮已暂缓清理，请核实 A 库后再同步")
+    # v2.1.75：多版本清理结果回显。此前 removed 只进内存 stats，last_message /
+    # 审计 detail 都不写，线上删了 218 个文件用户却看不到任何数字。这里把
+    # extra_version + 资源清单定位两路删除合并回显（同一作品两路不会重复计）。
+    _pp75 = stats.get("prepass") or {}
+    _xv_removed = int((_pp75.get("extra_version") or {}).get("removed", 0) or 0)
+    _ro75 = _pp75.get("resources_orphan_purge") or {}
+    _ro_removed = int(_ro75.get("removed", 0) or 0)
+    if _xv_removed or _ro_removed:
+        rule.last_message += f" · 已清理多余版本 {_xv_removed + _ro_removed} 个文件"
+    elif _ro75.get("candidate_works"):
+        # dry-run 或无可删项时也要让用户知道候选定位到了，避免「什么都没发生」的错觉
+        rule.last_message += (f" · 多余版本候选 {_ro75.get('candidate_works')} 部"
+                              "（本轮只统计未删）")
     # v0.9.8 #196：明确「慢在列目录、复制是增量的」——用户担心全量跑任务时据此判断
     rule.last_message += (f" · 列目录 {stats['walk_dirs']} 个/{stats['walk_list_calls']} 次请求"
                           f" · A库文件 {stats['walk_a_files']} · 未变跳过 {stats['unchanged']}")
@@ -3644,6 +3672,45 @@ def _plan_extra_version_purge(b_items: list[dict], rows: list, a_file_ids: set[s
                                  "keeper_file_id": keeper})
     out["candidates"] = len(out["to_delete"])
     return out
+
+
+def _mark_resources_purged(db: Session, file_ids: list[str]) -> int:
+    """v2.1.75：delete_files 成功后把对应的 resources 台账外空态行标记归档。
+
+    为什么必须做：v2.1.74 删 B 库文件时只调 api.delete_files，不回写 resources 行，
+    导致这些「文件已删、行还在且 clean_state=''」的条目下一轮又被
+    `_resources_orphan_candidates` 当候选（实测仙逆 83 行残留），每轮白列举一遍。
+
+    为什么用 clean_state='cleaned' 而不是新造 'purged'：
+      - 全局归档过滤器（db.py `_install_archive_filter`）隐藏 cleaned 行 → 页面不会
+        显示已删文件的幽灵行；新造状态会被 `!= 'cleaned'` 放行、漏给页面。
+      - `_resources_orphan_candidates` 只查 `== ''` → 标 cleaned 后自动不再入选。
+      - 幽灵目录清理只认 `clean_reason like 'B库内容已%'`；本处 reason 用
+        'B库多余版本已删（资源清单定位）'，以「B库多余版本」开头，**不会**误触
+        删空目录。
+      - v2.1.66 归档复活只认 source_name 精确命中 A 库 live 文件；这些旧版本在
+        A 库已不存在，不会被误复活。
+
+    只动 clean_state='' 的台账外空态行，绝不碰正常台账行 / 其他归档行。批量 UPDATE，
+    不逐行实例化 ORM。返回本轮标记条数（供审计与统计）。
+    """
+    if not file_ids:
+        return 0
+    _ids = [str(x) for x in file_ids if str(x)]
+    if not _ids:
+        return 0
+    try:
+        return int(db.execute(
+            update(Resource)
+            .where(Resource.file_id.in_(_ids), Resource.clean_state == "")
+            .values(clean_state="cleaned",
+                    clean_reason="B库多余版本已删（资源清单定位）",
+                    cleaned_at=utcnow())
+        ).rowcount or 0)
+    except Exception as exc:
+        # 标记失败不影响已删文件本身，只记录，绝不回滚已经成功的网盘删除
+        logger.warning("[mirror1.1] resources 行归档标记失败（不阻断）：%s", exc)
+        return 0
 
 
 def _resources_orphan_candidates(db: Session, rule: MirrorRule,
