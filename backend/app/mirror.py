@@ -1134,7 +1134,12 @@ async def reconcile_mappings_prepass(db: Session, rule: MirrorRule, nodes: dict,
                "extra_version": {"files_total": 0, "extra": 0, "candidates": 0,
                                  "no_ep": 0, "unresolved": 0, "anomaly": 0,
                                  "truncated": 0, "removed": 0, "failed": 0,
-                                 "dry_run": True},
+                                 "dry_run": True,
+                                 # v2.1.72 补：v2.1.71 只在下面 setdefault 的默认值里
+                                 # 加了这两个观测键，顶层这里漏了。setdefault 拿到的是
+                                 # 这份已存在的 dict → 读取 max_pairing_rate 抛 KeyError，
+                                 # 又在删除动作之前被 except 吞掉，导致真删仍未执行。
+                                 "max_pairing_rate": 0.0, "max_extra_ratio": 0.0},
                "skipped": 0}
     stats["prepass"] = prepass
     reprocess_keys: list[str] = []
@@ -1393,9 +1398,9 @@ async def reconcile_mappings_prepass(db: Session, rule: MirrorRule, nodes: dict,
                     _xv_stat["unresolved"] += len(_xv["unresolved"])
                     # 观测用：记录本轮最高的配对成功率 / 占比，验证护栏是否按新口径生效
                     _xv_stat["max_pairing_rate"] = max(
-                        _xv_stat["max_pairing_rate"], _xv.get("pairing_rate", 0.0))
+                        _xv_stat.get("max_pairing_rate", 0.0), _xv.get("pairing_rate", 0.0))
                     _xv_stat["max_extra_ratio"] = max(
-                        _xv_stat["max_extra_ratio"], _xv.get("extra_ratio", 0.0))
+                        _xv_stat.get("max_extra_ratio", 0.0), _xv.get("extra_ratio", 0.0))
                     if _xv["anomaly"]:
                         _xv_stat["anomaly"] += 1
                         logger.info("[mirror1.1] 多余版本跳过 %s：%s", wk,

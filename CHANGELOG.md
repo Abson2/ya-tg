@@ -6,6 +6,52 @@
 
 > 文档分工：`README.md` 只讲功能、部署与使用；逐版本的变更与修复细节统一写在这里，不写进 README。
 
+## v2.1.73 (2026-11-30)
+
+> 热修：v2.1.71 引入、v2.1.72 暴露的**第二处同类 bug** —— 观测字段缺键再次在
+> 删除动作之前抛异常被吞。用户升级 v2.1.72 重建后跑了一轮，日志仍只有一条：
+> `[mirror1.1] 多余版本判定异常（不阻断同步）work:蜘蛛侠崭新之日：'max_pairing_rate'`。
+> 本版补齐初始化键 + 读取加防御，并用**行为级端到端测试**锁死删除路径。
+
+### 一、事故现场（线上只读实测，2026-11-30 17:03）
+- 线上 `/api/health`=v2.1.72，容器 healthy、Up 7 min；`last_run` 09:02 UTC（=北京17:02）
+  `last_status=success` —— 用户"刚才运行的一次"确实跑完了镜像轮。
+- 但近 20 分钟 `[mirror1.1]` 清理日志仍只有 1 条，且是异常：
+  `多余版本判定异常 work:蜘蛛侠崭新之日：'max_pairing_rate'`（KeyError）。
+- 结论：v2.1.72 修好了 unresolved 类型错，但暴露出下一处——真删**依旧一次都没执行**。
+
+### 二、根因（同一模式的第二处）
+- v2.1.71 加的观测字段 `max_pairing_rate` / `max_extra_ratio` 只写进了
+  `prepass.setdefault("extra_version", {...})` 的**默认值**，而 prepass 顶层初始化
+  的 `extra_version` 字典漏了这两个键。
+- `stats["prepass"]` 一开始就带着这份顶层 dict，`setdefault` 返回的是已存在的旧
+  dict（无这两个键）→ `_xv_stat["max_pairing_rate"]` 读取即 KeyError。
+- 该行仍位于删除动作 `await api.delete_files()` **之前** → 异常被外层 except 吞成
+  "不阻断同步"，任何有 extra 的作品都走不到删除。
+
+### 三、修复（两处，防御式）
+- 顶层 `extra_version` 初始化补齐 `max_pairing_rate` / `max_extra_ratio`（=0.0）；
+- 读取改用 `_xv_stat.get("max_pairing_rate", 0.0)`，兼容任何历史/外部注入的缺键字典。
+- 判据/护栏/开关/删除动作/三道总闸一字未动。
+
+### 四、验证（行为级端到端 + 反证）
+- 新增 `tests/test_v2173_observability_keys_crash.py`（3 项）：**真正调用**
+  `reconcile_mappings_prepass` 走 extra_version 分支，构造 B 库正主 + extra 双版本，
+  断言 `api.delete_files` 被调用、extra 文件在删除列表、`removed>=1`、观测键存在。
+  这是 v2.1.72 锚点式测试漏掉的那类 bug —— 端到端测试任何删除前的异常都会让它红。
+- **反证**：临时撤销两处修复 → 日志重现线上那条 `'max_pairing_rate'`，端到端测试
+  立即变红且 `api.delete_files` 未被调用；恢复后复绿。
+- 全量 **2566 passed**（v2.1.72 为 2563，新增 3 项正好对上）；
+  前端 `npm run build` 通过，产物含 v2.1.73。
+
+### 五、部署
+- 升级：改 `IMAGE_TAG=v2.1.73` 重建容器。回滚 `IMAGE_TAG=v2.1.72`。
+- 重建后下一轮同步或启动补跑即可真删，无需改任何开关。
+- 观察点：日志出现 `[mirror1.1] 多余版本已删 <作品>：N 个文件`，且**不再**出现
+  `多余版本判定异常`；`prepass.extra_version.removed > 0`。
+- 安全不变：真删仍受 `mirror_mode=full` + 完整 A 树 + 非 anomaly 三闸；配对成功率
+  护栏防误删唯一副本；显式设开关 false 仍可退回 dry-run。
+
 ## v2.1.72 (2026-11-30)
 
 > 热修：v2.1.70 引入、v2.1.71 继承的**致命 bug** —— 多余版本真删功能从上线起
