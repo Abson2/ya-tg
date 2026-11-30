@@ -6,6 +6,61 @@
 
 > 文档分工：`README.md` 只讲功能、部署与使用；逐版本的变更与修复细节统一写在这里，不写进 README。
 
+## v2.1.74 (2026-11-30)
+
+> v2.1.73 的两个 bug 确实修好了（镜像轮跑完、日志 0 异常），但**清理依然没触发**——
+> 真正卡点浮出水面：extra 清理挂在 `probe_ids = all_medias[:50]`（按 id 硬切片、
+> 无轮转），731 部作品里仙逆 id=200（第199位）这类后排作品永远扫不到。
+> 用户拍板改用「**资源清单差集定位异常作品**」：不盲扫前 50 部，零网络全库精确定位。
+
+### 一、事故现场与方案（线上只读实测，2026-11-30 17:21-17:26）
+- 线上 v2.1.73 升级重跑：`last_run` 09:25 UTC（北京17:25）success，全程 mirror1.1
+  日志 0 条——既无 `int+list` 也无 `max_pairing_rate` 异常（前两版 bug 确实修好），
+  但也**没有一个「多余版本已删」**。
+- 根因=覆盖缺口，非 bug：`probe_ids` 按 `all_medias[:50]` 硬切片、无轮转；仙逆 id=200
+  排第199位，永远在窗口外。v2.1.71 文档里「靠滚动50部覆盖」的假设与代码不符。
+- 用户方案：**用映射清单（resources 差集）快速定位异常作品，再对异常作品定位清理**。
+  拍板判据=「台账配对+实列确认」（最安全），不采用「直接删」也不采用「先出清单」。
+
+### 二、数据核查（纯只读，2026-11-30）
+- resources 台账外空态行（`clean_state=''` 且 file_id 不在 `mirror_files.target_file_id`）
+  共 **1781 行**；file_id 确为 B 库句柄（仙逆 E166 旧 AAC 实测在 resources 且真实存在于 B 库）。
+- 关联路径：`dir_chain_json[1]`（作品根）= `mirror_media.target_dir_id`。勿用 parent_id
+  （季目录）或 share_dir_id（时而是季目录）——都不稳定。仙逆 chain[1]=1972326699209797657
+  命中 media id=200；完美世界同理。
+- 502 行可关联到 15 部有台账作品（含仙逆 83、完美世界）；1279 行作品根无台账（整部
+  没镜像的历史孤儿，如封神英雄榜），没有台账正主，护栏本就会拦，不碰。
+- 抽查列 B 库：仙逆目录实列 252 条（台账外 83），台账台账外文件确实真实存在。
+
+### 三、实现
+- 新增纯函数 `_resources_orphan_candidates(db, rule, limit)`：纯 SQL + dir_chain 解析，
+  按作品根关联 mirror_media，全库定位候选作品（残留多的优先），零网络。无台账正主的
+  历史孤儿直接排除。
+- prepass 新增独立清理段（source_gone 之后、ghost 之前）：对每个候选作品
+  ① `_collect_b_listing` 列 B 库**二次确认**（列不完整一律跳过），
+  ② 复用 `_plan_extra_version_purge` 判据（正主实存 + 集号配对 + anomaly 护栏），
+  ③ 只对配对成功的 to_delete 执行 `api.delete_files`。
+- 不新增开关：复用 `mirror_purge_extra_versions` + `mirror_purge_extra_versions_max`；
+  真删仍受 `mirror_mode=full` + `complete` + 非 anomaly 三闸；显式 false 退回 dry-run。
+- 顶层 prepass 初始化注册 `resources_orphan_purge` 全字段（吸取 v2.1.73 缺键教训）。
+- removed 同步累加进 `extra_version.removed`，兼容既有看板字段。
+
+### 四、验证（反证做过）
+- 新增 `tests/test_v2174_resources_orphan_purge.py`（8 项）：dir_chain 关联、无台账排除、
+  归档/台账内排除、排序限量、**端到端**（候选→列B库确认→配对删除，正主不删）、
+  反证正主实存护栏、dry-run、版本锁。
+- **反证**：把实现改成「绕过判据直接用 resources orphan_files 删」（即用户没选的方案），
+  `test_no_live_keeper_blocks_delete` 立即变红（唯一副本 OLD166 被误删），恢复复绿。
+- 全量 **2574 passed**（v2.1.73 为 2566，新增 8 项正好对上）；前端 build 通过。
+
+### 五、部署
+- 升级：改 `IMAGE_TAG=v2.1.74` 重建容器。回滚 `IMAGE_TAG=v2.1.73`。
+- 重建后下一轮同步或启动补跑即按资源清单定位清理，无需改开关。
+- 观察点：日志出现 `[mirror1.1] 多余版本已删 <作品>：N 个文件（资源清单定位）`，
+  `prepass.resources_orphan_purge.candidate_works≈15 / removed>0`；
+  仙逆 B 库文件数从 252 降到约 169。1279 行无台账历史孤儿不自动删（进人工清单）。
+- 安全不变：真删仍受 full + 完整 A 树 + 非 anomaly 三闸 + 正主实存判据。
+
 ## v2.1.73 (2026-11-30)
 
 > 热修：v2.1.71 引入、v2.1.72 暴露的**第二处同类 bug** —— 观测字段缺键再次在

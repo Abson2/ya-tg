@@ -1140,6 +1140,12 @@ async def reconcile_mappings_prepass(db: Session, rule: MirrorRule, nodes: dict,
                                  # 这份已存在的 dict → 读取 max_pairing_rate 抛 KeyError，
                                  # 又在删除动作之前被 except 吞掉，导致真删仍未执行。
                                  "max_pairing_rate": 0.0, "max_extra_ratio": 0.0},
+               # v2.1.74：资源清单差集定位的清理统计（顶层必须注册，避免 setdefault
+               # 拿到缺键旧 dict 再踩 v2.1.73 那种 KeyError）。
+               "resources_orphan_purge": {
+                   "candidate_works": 0, "candidate_files": 0, "verified": 0,
+                   "removed": 0, "failed": 0, "skipped_no_keeper": 0,
+                   "anomaly": 0, "dry_run": True},
                "skipped": 0}
     stats["prepass"] = prepass
     reprocess_keys: list[str] = []
@@ -1460,6 +1466,60 @@ async def reconcile_mappings_prepass(db: Session, rule: MirrorRule, nodes: dict,
                         logger.warning("[mirror1.1] 源已删清理失败 media=%s：%s", _mid, exc)
         except Exception as exc:
             logger.warning("[mirror1.1] 源已删清理判定异常（不阻断同步）：%s", exc)
+
+        # v2.1.74：资源清单差集定位的多版本清理。
+        # 原 extra_version 清理只在主循环 probe_ids（all_medias[:50] 按 id 硬切片）里跑，
+        # 仙逆 id=200 这类后排作品永远扫不到 → 清理从未触发。这里从 resources 台账外
+        # 空态行反查候选作品（实测 502 行 / 15 部有台账作品），全库精确定位、零盲扫。
+        # 安全：只对候选列 B 库二次确认，删除仍走 _plan_extra_version_purge 的
+        #「正主实存 + 集号配对 + anomaly 护栏」；无台账正主的历史孤儿（1279 行）不碰。
+        try:
+            _ro_limit = max(0, int(runtime_config.get(
+                db, "mirror_purge_extra_versions_max") or 100))
+            _ro_stat = prepass.setdefault("resources_orphan_purge", {
+                "candidate_works": 0, "candidate_files": 0, "verified": 0,
+                "removed": 0, "failed": 0, "skipped_no_keeper": 0,
+                "anomaly": 0, "dry_run": True})
+            _ro_do = bool(_extra_delete and complete and _full_all)
+            _ro_stat["dry_run"] = not _ro_do
+            _ro_cands = _resources_orphan_candidates(db, rule, limit=_ro_limit)
+            _ro_stat["candidate_works"] = len(_ro_cands)
+            for _cand in _ro_cands:
+                _media = _cand["media"]
+                _ro_stat["candidate_files"] += len(_cand["orphan_files"])
+                if not _ro_do:
+                    continue
+                # 二次确认：列 B 库实列。列不完整一律跳过，绝不据此删文件。
+                _b_items, _b_verified = await _collect_b_listing(api, _media)
+                if not _b_verified:
+                    continue
+                _ro_stat["verified"] += 1
+                _rows = list(db.scalars(select(MirrorFile).where(
+                    MirrorFile.media_id == _media.id)).all())
+                _ro_plan = _plan_extra_version_purge(
+                    _b_items, _rows, a_file_ids, max_delete=_ro_limit)
+                if _ro_plan["anomaly"]:
+                    _ro_stat["anomaly"] += 1
+                    logger.info("[mirror1.1] 资源清单候选跳过 %s：%s",
+                                str(getattr(_media, "title_standard", "") or ""),
+                                _ro_plan["skipped_reason"])
+                    continue
+                _ro_stat["skipped_no_keeper"] += _ro_plan["no_ep"] + len(_ro_plan["unresolved"])
+                if _ro_plan["to_delete"]:
+                    _ids = [d["file_id"] for d in _ro_plan["to_delete"]]
+                    try:
+                        await api.delete_files(_ids)
+                        _ro_stat["removed"] += len(_ids)
+                        prepass["extra_version"]["removed"] += len(_ids)
+                        logger.info("[mirror1.1] 多余版本已删 %s：%s 个文件（资源清单定位）",
+                                    str(getattr(_media, "title_standard", "") or ""), len(_ids))
+                    except Exception as exc:
+                        _ro_stat["failed"] += 1
+                        logger.warning("[mirror1.1] 资源清单候选删除失败 %s：%s",
+                                       str(getattr(_media, "title_standard", "") or ""), exc)
+        except Exception as exc:
+            logger.warning("[mirror1.1] 资源清单差集清理异常（不阻断同步）：%s", exc)
+            prepass["resources_orphan_error"] = str(exc)[:200]
 
         # v2.1.67：存量幽灵目录清理——C 类只遍历有 mirror_media 映射的作品，
         # 但诉讼女王这类「已归档 + 映射已清」的历史遗留（实测 24 个归档 B 目录里
@@ -3584,6 +3644,62 @@ def _plan_extra_version_purge(b_items: list[dict], rows: list, a_file_ids: set[s
                                  "keeper_file_id": keeper})
     out["candidates"] = len(out["to_delete"])
     return out
+
+
+def _resources_orphan_candidates(db: Session, rule: MirrorRule,
+                                 *, limit: int = 100) -> list[dict]:
+    """v2.1.74：用「资源清单差集」全库定位有多版本残留的候选作品（纯读、零网络）。
+
+    为什么需要它：原 extra 清理挂在主循环 `probe_ids`（`all_medias[:50]` 按 id 硬切片）
+    里，731 部作品里仙逆 id=200（第199位）这类后排作品永远扫不到 → 清理从不触发。
+    改成从 resources 表反查——那批「B 库实际存在、但不在台账 target_file_id、
+    clean_state='' 」的旧版本文件，本身就是残留的**直接证据**，用它们定位作品，
+    不必盲扫前 50 部。
+
+    关联路径（实测 2026-11-30，勿改成 parent_id / share_dir_id）：
+      - 台账外行的 `dir_chain_json[1]` = 作品根 dirId = `mirror_media.target_dir_id`；
+        仙逆 E166 验证：chain=[季, 1972326699209797657(作品根), ...]，正好命中 media id=200。
+      - `parent_id` 是季目录、`share_dir_id` 有时是季目录有时是作品根，都不稳定，不用。
+    只收链到**有台账作品**的残留（实测 502 行 / 15 部）；「整个作品都没镜像」的历史
+    孤儿（1279 行，如封神英雄榜）没有台账正主，护栏本就会拦，不在这里处理。
+
+    返回每项 {"media": MirrorMedia, "orphan_files": [...]}；media 用于列 B 库二次确认，
+    orphan_files 供观测（不直接当删除依据——删除仍走 `_plan_extra_version_purge` 的
+    正主实存判据，防 resources 记录滞后误删）。
+    """
+    ledger_ids = {str(r[0]) for r in db.execute(
+        select(MirrorFile.target_file_id)
+        .where(MirrorFile.rule_id == rule.id, MirrorFile.target_file_id.isnot(None))
+        .where(MirrorFile.target_file_id != ""))}
+    # 归档过滤器会自动排除 clean_state='cleaned'，这里只取空态（未归档）的台账外行。
+    _orphan_q = select(Resource.file_id, Resource.name, Resource.dir_chain_json,
+                       Resource.size).where(Resource.clean_state == "")
+    if ledger_ids:
+        _orphan_q = _orphan_q.where(Resource.file_id.notin_(ledger_ids))
+    orphan_rows = db.execute(_orphan_q).all()
+    # 作品根 dirId -> 该作品下台账外文件
+    by_root: dict[str, list[dict]] = {}
+    for fid, name, chain_json, size in orphan_rows:
+        try:
+            chain = json.loads(chain_json or "[]")
+        except (ValueError, TypeError):
+            continue
+        root = str(chain[1]) if len(chain) > 1 and chain[1] else ""
+        if not root:
+            continue
+        by_root.setdefault(root, []).append(
+            {"file_id": str(fid), "name": str(name or ""), "size": int(size or 0)})
+    media_by_root = {str(m.target_dir_id): m for m in db.scalars(
+        select(MirrorMedia).where(MirrorMedia.rule_id == rule.id,
+                                  MirrorMedia.target_dir_id.isnot(None))).all()}
+    out: list[dict] = []
+    for root, files in by_root.items():
+        media = media_by_root.get(root)
+        if media is None:
+            continue  # 无台账正主：护栏会拦，不列为候选
+        out.append({"media": media, "orphan_files": files, "root_dir_id": root})
+    out.sort(key=lambda x: -len(x["orphan_files"]))  # 残留多的优先
+    return out[:max(0, int(limit))]
 
 
 def _plan_source_gone_purge(rows: list, a_file_ids: set[str],
