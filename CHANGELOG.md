@@ -6,6 +6,92 @@
 
 > 文档分工：`README.md` 只讲功能、部署与使用；逐版本的变更与修复细节统一写在这里，不写进 README。
 
+## v2.1.70 (2026-11-30)
+
+> 用户口径：「A 库已不存在的多版本文件也需要做清理」。
+> 补两条此前**没有任何代码路径覆盖**的清理。默认都只统计不删（dry-run），
+> 先看清单再决定动手。
+
+### 一、问题：三条清理路径交叉盲区（真机实锤）
+
+仙逆 E166 在 B 库有两份，A 库只剩一份：
+
+| | A 库 | B 库·新版 | B 库·旧版 |
+|---|---|---|---|
+| 文件 | `仙逆.2023.S01E166…` | `Renegade Immortal…DDP 2.0.mkv` | `Renegade Immortal…AAC 2.0-ColorWEB.mp4` |
+| 体积 | 1.38 GiB | 1.38 GiB | **1.18 GiB** |
+| 台账 | 有源 | 有行（正确） | **命中 0 行** |
+
+三条路径全部绕过它：
+
+1. **C 类按作品级判定**（`mirror.py` `if complete and not in_a and wk not in a_work_keys`）——
+   整部作品还在 A 库就整段不进；
+2. **A 类缺集判定只判「B 少」**（`b_file_count < len(synced_a_rows)`）——
+   B 库文件数 **多于**台账时直接不判，多出来的那份没有任何分支接住；
+3. **归档对账按 `clean_state` 走** —— 旧版本在资源库里是空态，不会被标记。
+
+结果：文件无人引用、永久占盘。同类作品实测 45 个目录 / 44 部作品存在该现象。
+
+### 二、新增两条清理（判据各自独立）
+
+| | 清理一：A 源已删的台账行 | 清理二：B 库同集多版本 |
+|---|---|---|
+| 覆盖 | 单集源文件在 A 库消失、但作品还在 | A 库只剩一份、B 库留了两份 |
+| 判据 | `status=synced` 且 `source_file_id ∉ A 树` 且 `target_file_id` 非空 | B 库实存文件不在台账，且**该集在台账已有可用正主** |
+| 动作 | 删 B 文件 + 行标 `superseded`（不物理删行） | 只删多余那份，台账认的正主不动 |
+| 开关 | `mirror_purge_source_gone`（默认 **false**） | `mirror_purge_extra_versions`（默认 **false**） |
+| 预算 | `mirror_purge_source_gone_max`（默认 200） | `mirror_purge_extra_versions_max`（默认 20，单部作品） |
+
+### 三、防误删设计（本版重点，缺一不删）
+
+**清理二的三重判据**：
+1. 该 B 文件不在台账 `target_file_id` 里（否则它才是正主，不能动）；
+2. 能解析出集号（解析不出 → 只进人工清单，绝不猜）；
+3. **台账里该集已有 synced 行，且那一行的 `target_file_id` 确实存在于 B 库实列中** ——
+   这一步防的是「台账记着一个早已不存在的 fileId，而眼前这份才是真身」。
+   台账失效时删掉眼前这份，就是把唯一副本删了。
+
+**两道比例护栏（与开关无关、始终生效）**：
+- 清理一：候选占参与判定行数 **超三成** → 疑似 A 树枚举不完整，本轮一条都不删；
+- 清理二：多余文件占实存 **过半且超过 20 个** → 疑似列目录出错或台账大面积没回填，整部跳过。
+
+**其它总闸**：`mirror_mode=full`（半镜像下只管统计）、`complete=True`（A 树完整）、
+`verified=True`（B 库列目录完整可信）。任一条不满足都只统计不动手。
+
+### 四、重构：B 库列举拆成两层（严格等价）
+
+`_b_file_candidates` 拆为 `_collect_b_listing`（递归列目录，返回**未去重的原始文件条目**）
++ `_candidates_from_items`（压成查表）。原因：`candidates` 是
+`{归一化名:size → fileId}` 的字典，**同名同 size 会互相覆盖**，做「B 库到底有哪些文件」
+的对账时会丢信息。
+
+`_b_file_candidates` 对外行为一字不变，prepass 与清理二共用同一次遍历，**接口开销与改前相同**。
+
+新增 `tests/test_v2170_extra_version_purge.py`（16 项），覆盖拆分等价性、两条清理的判据、
+五道护栏与 dry-run 默认值。判据本身写成纯函数 `_plan_extra_version_purge` /
+`_plan_source_gone_purge`（不碰网络、不写库），测试直接对拍它们的返回结构。
+
+全量 **2549 passed / 0 failed**（v2.1.69 为 2533，本版新增 16）。
+
+**反证（逐项回退 → 必须报红 → 还原）**：
+| 回退项 | 结果 |
+|---|---|
+| 去掉「台账正主必须实存于 B 库」校验 | `test_extra_version_requires_live_keeper` 红 |
+| 去掉「源已删超三成」护栏 | `test_source_gone_anomaly_guard` 红 |
+| 去掉「多余文件占比过半」护栏 | `test_extra_version_anomaly_guard_blocks_mass_delete` 红 |
+| `_b_file_candidates` 塞回自己的遍历实现 | `test_b_file_candidates_is_pure_delegation` 红 |
+| 两个清理开关默认改成 true | `test_switches_default_off` 红 |
+
+### 五、怎么用（先 dry-run）
+
+1. 部署后先跑一轮同步，看准备页/同步结果里的两个统计：
+   - 「源已删 · 候选 N」——A 库源文件已消失、B 库文件仍留着的行数；
+   - 「多余版本 · 候选 N / 待人工确认 M」——B 库同集多份里可自动判定的与需人工看的。
+2. 核对无误后再把 `mirror_purge_source_gone` / `mirror_purge_extra_versions` 设为 `true`。
+3. 想先看清单不动手，保持默认 `false` 即可，统计照常输出。
+
+回滚：`IMAGE_TAG=v2.1.69`。
+
 ## v2.1.69 (2026-11-29)
 
 > 第二轮审计收口，用户口径：「1、2、3 一起完成后再发版」——

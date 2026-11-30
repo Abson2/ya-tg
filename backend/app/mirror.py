@@ -1127,6 +1127,14 @@ async def reconcile_mappings_prepass(db: Session, rule: MirrorRule, nodes: dict,
                "c_candidates": 0, "c_anomaly": 0, "c_deferred": 0, "b_over_budget": 0,
                "b_invalid_reprocess": 0, "a_single_file_fix": 0,
                "a_missing_episodes": 0, "d_unchanged": 0,
+               # v2.1.70：两套「A 库已不存在」清理的统计（dry_run 时也只有统计）
+               "source_gone": {"checked": 0, "candidates": 0, "anomaly": 0,
+                               "skipped_reason": "", "truncated": 0,
+                               "removed": 0, "failed": 0, "dry_run": True},
+               "extra_version": {"files_total": 0, "extra": 0, "candidates": 0,
+                                 "no_ep": 0, "unresolved": 0, "anomaly": 0,
+                                 "truncated": 0, "removed": 0, "failed": 0,
+                                 "dry_run": True},
                "skipped": 0}
     stats["prepass"] = prepass
     reprocess_keys: list[str] = []
@@ -1141,6 +1149,19 @@ async def reconcile_mappings_prepass(db: Session, rule: MirrorRule, nodes: dict,
             max_media = max(0, int(runtime_config.get(db, "mirror_prepass_max_media") or 50))
         except (TypeError, ValueError):
             max_media = 50
+
+        # v2.1.70：两套「A 库已不存在」清理的开关。**默认 false = 只统计不删**，
+        # 先让用户看到清单再决定动手；真删必须显式打开，且仍受 mirror_mode=full
+        # 与 complete=True 两道总闸约束。
+        def _flag(key: str) -> bool:
+            return str(runtime_config.get(db, key) or "false").strip().lower() in (
+                "1", "true", "yes", "on")
+
+        _extra_delete = _flag("mirror_purge_extra_versions")
+        _sg_delete = _flag("mirror_purge_source_gone")
+        # 半镜像（B 是 A 超集）语义下，任何「删 B 库文件」都不得执行，只管统计。
+        _mode_all = str(runtime_config.get(db, "mirror_mode") or "full").lower().strip()
+        _full_all = _mode_all not in ("half", "semi", "partial", "0", "false", "off")
 
         a_file_ids, a_source_fps, a_work_keys = _build_a_facts(nodes, works)
         # v2.1.40（真机反馈）：C 类必须覆盖**全库**，不能被 `[:max_media]` 截断。
@@ -1303,7 +1324,11 @@ async def reconcile_mappings_prepass(db: Session, rule: MirrorRule, nodes: dict,
             # 语义不变（这里本来每部都要重新读一次 rows 的字段）。
             db.expire_on_commit = False
             db.commit()
-            candidates, verified = await api_b_candidates_safe(api, media)
+            # v2.1.70：与 `api_b_candidates_safe` 同一次列目录，但同时留下**原始
+            # 文件条目**（candidates 是去重后的字典，同名同 size 会互相覆盖）。
+            # 两者出自同一次遍历，接口开销与改前完全相同。
+            b_items, verified = await _collect_b_listing(api, media)
+            candidates = _candidates_from_items(b_items)
             if not verified:
                 prepass["skipped"] += 1
                 continue
@@ -1336,6 +1361,87 @@ async def reconcile_mappings_prepass(db: Session, rule: MirrorRule, nodes: dict,
                 prepass["a_single_file_fix"] += 1
             else:
                 prepass["d_unchanged"] += 1
+
+            # v2.1.70：B 库同集多版本清理（A 库只剩一份、B 库留了两份的场景）。
+            # 上面四类判定都不会碰它：C 类要整部消失、A 类只判「B 少」、D 类不看。
+            # 判据与护栏全在 `_plan_extra_version_purge`（纯函数，可单测对拍）。
+            try:
+                _xv = _plan_extra_version_purge(
+                    b_items, rows, a_file_ids,
+                    max_delete=max(0, int(runtime_config.get(
+                        db, "mirror_purge_extra_versions_max") or 20)))
+                if _xv["extra"]:
+                    _xv_can_delete = bool(_extra_delete and complete and _full_all)
+                    _xv_stat = prepass.setdefault("extra_version", {
+                        "files_total": 0, "extra": 0, "candidates": 0, "no_ep": 0,
+                        "unresolved": 0, "anomaly": 0, "truncated": 0,
+                        "removed": 0, "failed": 0, "dry_run": True})
+                    if prepass["extra_version"]["files_total"] == 0:
+                        _xv_stat["dry_run"] = not _xv_can_delete
+                    elif _xv_can_delete:
+                        _xv_stat["dry_run"] = False
+                    for _k in ("files_total", "extra", "candidates", "no_ep",
+                               "unresolved", "truncated"):
+                        _xv_stat[_k] += _xv[_k]
+                    if _xv["anomaly"]:
+                        _xv_stat["anomaly"] += 1
+                        logger.info("[mirror1.1] 多余版本跳过 %s：%s", wk,
+                                    _xv["skipped_reason"])
+                    if _xv["to_delete"] and _xv_can_delete:
+                        _ids = [d["file_id"] for d in _xv["to_delete"]]
+                        try:
+                            await api.delete_files(_ids)
+                            _xv_stat["removed"] += len(_ids)
+                            logger.info("[mirror1.1] 多余版本已删 %s：%s 个文件",
+                                        wk, len(_ids))
+                        except Exception as exc:
+                            _xv_stat["failed"] += 1
+                            logger.warning("[mirror1.1] 多余版本删除失败 %s：%s",
+                                           wk, exc)
+            except Exception as exc:
+                logger.warning("[mirror1.1] 多余版本判定异常（不阻断同步）%s：%s", wk, exc)
+
+        # v2.1.70：清理一 —— A 库源文件已删的台账行。
+        # 与 C 类的区别：C 类判「整部作品消失」，这里判「单集源文件消失但作品还在」。
+        # 后者此前没有任何路径处理：台账行仍是 synced，B 库文件永远留着。
+        # 判据是纯集合运算（source_file_id ∉ A 树），零接口开销，所以覆盖全库。
+        try:
+            _sg_plan = _plan_source_gone_purge(
+                db.execute(select(MirrorFile.id, MirrorFile.media_id,
+                                  MirrorFile.source_file_id, MirrorFile.target_file_id,
+                                  MirrorFile.status, MirrorFile.file_name)
+                           .where(MirrorFile.rule_id == rule.id)).all(),
+                a_file_ids,
+                max_delete=max(0, int(runtime_config.get(
+                    db, "mirror_purge_source_gone_max") or 200)))
+            _sg_stat = prepass["source_gone"]
+            _sg_stat["checked"] = _sg_plan["checked"]
+            _sg_stat["candidates"] = _sg_plan["candidates"]
+            _sg_stat["anomaly"] = 1 if _sg_plan["anomaly"] else 0
+            _sg_stat["skipped_reason"] = _sg_plan["skipped_reason"]
+            _sg_stat["truncated"] = _sg_plan["truncated"]
+            _sg_do = bool(_sg_delete and complete and _full_all)
+            _sg_stat["dry_run"] = not _sg_do
+            if _sg_plan["anomaly"]:
+                logger.warning("[mirror1.1] 源已删清理跳过：%s", _sg_plan["skipped_reason"])
+            if _sg_do and _sg_plan["to_delete"]:
+                _by_mid: dict[int, list] = {}
+                for _c in _sg_plan["to_delete"]:
+                    _by_mid.setdefault(_c["media_id"], []).append(_c)
+                for _mid, _cs in _by_mid.items():
+                    try:
+                        await api.delete_files([c["target_file_id"] for c in _cs])
+                        db.execute(update(MirrorFile)
+                                   .where(MirrorFile.id.in_([c["row_id"] for c in _cs]))
+                                   .values(status="superseded"))
+                        db.commit()
+                        _sg_stat["removed"] += len(_cs)
+                    except Exception as exc:
+                        db.rollback()
+                        _sg_stat["failed"] += len(_cs)
+                        logger.warning("[mirror1.1] 源已删清理失败 media=%s：%s", _mid, exc)
+        except Exception as exc:
+            logger.warning("[mirror1.1] 源已删清理判定异常（不阻断同步）：%s", exc)
 
         # v2.1.67：存量幽灵目录清理——C 类只遍历有 mirror_media 映射的作品，
         # 但诉讼女王这类「已归档 + 映射已清」的历史遗留（实测 24 个归档 B 目录里
@@ -3242,21 +3348,28 @@ async def sync_rule(db: Session, rule: MirrorRule, *, max_polls: int = 8,
     return stats
 
 
-async def _b_file_candidates(api: GuangYaWebFiles, media: MirrorMedia) -> tuple[dict[str, str], bool]:
-    """只读列 B 库该作品目录（含直属子目录），返回 (候选映射, 列目录是否完整可信)。
+async def _collect_b_listing(api: GuangYaWebFiles,
+                             media: MirrorMedia) -> tuple[list[dict], bool]:
+    """只读递归列 B 库该作品目录，返回 (**文件条目原始列表**, 列目录是否完整可信)。
 
-    v0.8.4：既供 backfill 补齐映射，也供 sync_rule 重试前核对。
-    v0.8.7：**必须区分「B 库确实空」与「没读到」**。`verified=False`（接口异常 /
-    分页不完整）时调用方绝不能据此判断文件缺失，否则接口抖动会把已同步文件
-    误判成丢失并重复复制。
+    v2.1.70：从 `_b_file_candidates` 里拆出来（严格等价，行为不变），因为那函数
+    返回的 `candidates` 是 `{归一化名:size → fileId}` 的**字典**：同名同 size 的
+    两份文件会互相覆盖，只留一个 fileId。做「B 库到底有哪些文件」这类对账时，
+    字典会丢信息 —— 必须拿到未去重的原始条目。
+
+    返回的条目只含**文件**（`resType != 2` 且有 fileId），目录条目已被剔掉。
+    `verified` 语义与 `_b_file_candidates` 完全一致：每个目录列举都成功、没有
+    撞上 60 层上限、且至少列过一个目录。
     """
     # v0.8.7：改为**递归遍历**（旧版只列主目录 + 一层直属子目录）。剧集常在
     # `作品/Season 1/1080p/` 多层结构里，只列一层会把「文件其实在更深层」
     # 误判成「B 库空」，从而重复复制整部作品。
-    listing: list[tuple[list[dict], bool]] = []
+    files: list[dict] = []
     stack = [str(media.target_dir_id or "")]
     visited: set[str] = set()
     truncated = False
+    listed = 0
+    all_ok = True
     while stack:
         pid = stack.pop()
         if not pid or pid in visited:
@@ -3269,25 +3382,212 @@ async def _b_file_candidates(api: GuangYaWebFiles, media: MirrorMedia) -> tuple[
             items, ok = await _list_dir(api, pid)
         except Exception as exc:
             logger.debug("[mirror] B 库列目录失败 %s：%s", pid, exc)
-            listing.append(([], False))
+            listed += 1
+            all_ok = False
             continue
-        listing.append((items, ok))
-        for it in items:
-            if int(it.get("resType", 1) or 1) == 2 and it.get("fileId"):
-                stack.append(str(it["fileId"]))
-    verified = bool(listing) and not truncated and all(o for _, o in listing)
-    candidates: dict[str, str] = {}
-    for items, _ in listing:
+        listed += 1
+        if not ok:
+            all_ok = False
         for it in items:
             if int(it.get("resType", 1) or 1) == 2:
+                if it.get("fileId"):
+                    stack.append(str(it["fileId"]))
                 continue
-            fid = str(it.get("fileId") or "")
-            name = _dir_name(it)
-            size = int(it.get("fileSize", 0) or 0)
-            if fid:
-                candidates[f"{normalize_work_name(name)}:{size}".rstrip(":")] = fid
-                candidates[normalize_work_name(name)] = fid
-    return candidates, verified
+            if it.get("fileId"):
+                files.append(it)
+    verified = bool(listed) and not truncated and all_ok
+    return files, verified
+
+
+def _candidates_from_items(items: list[dict]) -> dict[str, str]:
+    """把 `_collect_b_listing` 的文件条目压成「名字(+size) → fileId」查表。
+
+    与拆分前 `_b_file_candidates` 的构造过程逐字一致（含 `rstrip(":")` 处理
+    size=0 时的尾冒号），保证所有既有调用方的查表结果不变。
+    """
+    candidates: dict[str, str] = {}
+    for it in items:
+        fid = str(it.get("fileId") or "")
+        name = _dir_name(it)
+        size = int(it.get("fileSize", 0) or 0)
+        if fid:
+            candidates[f"{normalize_work_name(name)}:{size}".rstrip(":")] = fid
+            candidates[normalize_work_name(name)] = fid
+    return candidates
+
+
+async def _b_file_candidates(api: GuangYaWebFiles, media: MirrorMedia) -> tuple[dict[str, str], bool]:
+    """只读列 B 库该作品目录（含直属子目录），返回 (候选映射, 列目录是否完整可信)。
+
+    v0.8.4：既供 backfill 补齐映射，也供 sync_rule 重试前核对。
+    v0.8.7：**必须区分「B 库确实空」与「没读到」**。`verified=False`（接口异常 /
+    分页不完整）时调用方绝不能据此判断文件缺失，否则接口抖动会把已同步文件
+    误判成丢失并重复复制。
+    """
+    items, verified = await _collect_b_listing(api, media)
+    return _candidates_from_items(items), verified
+
+
+# ---------------------------------------------------------------------------
+# v2.1.70：A 库已不存在的多余文件清理（两套判据、各自纯函数）
+#
+# 病根（真机 2026-11-30 实锤）：仙逆 E166 在 B 库有两份（1.38GiB 新版 + 1.18GiB
+# 旧版），A 库只有一份。三条清理路径全部绕过它：
+#   ① C 类按**作品级**判定（`if complete and not in_a and wk not in a_work_keys`），
+#      整部作品还在 A 库就整段不进；
+#   ② A 类缺集判定只判「B 少」（`b_file_count < len(synced_a_rows)`），B 库文件数
+#      **多于**台账时直接 `[]`，多出来的那份没有任何分支接住；
+#   ③ 归档对账按 `clean_state` 走，旧版本在资源库里是空态，不会被标记。
+# 结果就是这个文件谁都不认、永久占盘（仙逆一部 84 集 × 旧版 ≈ 97GiB）。
+# ---------------------------------------------------------------------------
+
+
+def _episode_key(name: str) -> tuple[int | None, int | None]:
+    """从文件名解析 (季, 集)。解析不出返回 (None, None) —— **绝不猜**。
+
+    电影、花絮、无集号的文件都会落到 (None, None)，调用方必须据此跳过，
+    不能拿「没有集号」当成「第 0 集」去和别的文件配对。
+    """
+    try:
+        hint = parse_media_name(str(name or ""), "")
+    except Exception:
+        return None, None
+    season, episode = hint.get("season"), hint.get("episode")
+    try:
+        season = int(season) if season is not None else None
+    except (TypeError, ValueError):
+        season = None
+    try:
+        episode = int(episode) if episode is not None else None
+    except (TypeError, ValueError):
+        episode = None
+    return season, episode
+
+
+def _plan_extra_version_purge(b_items: list[dict], rows: list, a_file_ids: set[str],
+                              *, max_delete: int = 20) -> dict:
+    """算出「B 库同集多版本」的删除计划。**纯函数**：不碰网络、不写库。
+
+    只处理**A 库源文件仍在**的台账行（`source_file_id in a_file_ids`）：
+    源已删的行归「清理一」管，两边职责不重叠，避免同一行被两套逻辑争抢。
+
+    判据链（缺一不删，这是防误删的核心）：
+      1. 该 B 文件不在台账 `target_file_id` 里（否则它才是正主，不能动）；
+      2. 能解析出集号（否则无法配对，进人工清单）；
+      3. **台账里该集已有 synced 行，且那一行的 target_file_id 确实存在于
+         B 库实列中** —— 这一步防的是「台账记着一个早已不存在的 fileId，
+         而眼前这份才是真身」。台账失效时删掉眼前这份就是把唯一副本删了。
+      4. 通过上面三条才判为旧版本残留。
+
+    护栏：`extra / 实存 > 50%` 且 `extra > 20` 时整部跳过（`anomaly=True`），
+    那更像列目录出错或台账大面积没回填，不是真的多出这么多份。
+    """
+    out: dict = {"files_total": 0, "extra": 0, "candidates": 0, "to_delete": [],
+                 "unresolved": [], "no_ep": 0, "anomaly": False,
+                 "skipped_reason": "", "truncated": 0}
+    items = [it for it in (b_items or []) if str(it.get("fileId") or "")]
+    out["files_total"] = len(items)
+    if not items:
+        return out
+
+    ledger_ids = {str(getattr(r, "target_file_id", "") or "").strip()
+                  for r in (rows or [])}
+    ledger_ids.discard("")
+    b_ids = {str(it["fileId"]) for it in items}
+    extra = [it for it in items if str(it["fileId"]) not in ledger_ids]
+    out["extra"] = len(extra)
+    if not extra:
+        return out
+
+    if len(extra) > 20 and len(extra) * 2 > len(items):
+        out["anomaly"] = True
+        out["skipped_reason"] = "多余文件占比过半，疑似列目录异常或台账未回填"
+        return out
+
+    # 台账里有「可用正确版本」的集号索引：必须源文件仍在 A 库、且 target 实存于 B 库。
+    ledger_ep: dict[tuple[int | None, int | None], str] = {}
+    for r in (rows or []):
+        if str(getattr(r, "status", "") or "") != "synced":
+            continue
+        if str(getattr(r, "source_file_id", "") or "") not in a_file_ids:
+            continue
+        tid = str(getattr(r, "target_file_id", "") or "").strip()
+        if not tid or tid not in b_ids:
+            continue
+        for name in _b_names(r):
+            key = _episode_key(name)
+            if key[1] is not None:
+                ledger_ep.setdefault(key, tid)
+                break
+
+    for it in extra:
+        fid = str(it["fileId"])
+        name = _dir_name(it)
+        size = int(it.get("fileSize", 0) or 0)
+        key = _episode_key(name)
+        if key[1] is None:
+            out["no_ep"] += 1
+            out["unresolved"].append({"file_id": fid, "name": name, "size": size,
+                                      "reason": "解析不出集号，无法与其他版本配对"})
+            continue
+        keeper = ledger_ep.get(key)
+        if not keeper:
+            out["unresolved"].append({
+                "file_id": fid, "name": name, "size": size,
+                "reason": f"第 {key[1]} 集在台账中没有可用的正确版本"})
+            continue
+        if len(out["to_delete"]) >= max(0, int(max_delete)):
+            out["truncated"] += 1
+            continue
+        out["to_delete"].append({"file_id": fid, "name": name, "size": size,
+                                 "episode": key[1], "season": key[0],
+                                 "keeper_file_id": keeper})
+    out["candidates"] = len(out["to_delete"])
+    return out
+
+
+def _plan_source_gone_purge(rows: list, a_file_ids: set[str],
+                           *, max_delete: int = 200) -> dict:
+    """算出「A 库源文件已删」的台账行清理计划。**纯函数**：不碰网络、不写库。
+
+    判据（全部满足才进候选）：
+      1. `status == "synced"`（只清真正同步过的；failed/pending 没有 B 文件可删）；
+      2. `source_file_id` 非空且**不在** A 树文件集里；
+      3. `target_file_id` 非空（有 B 库句柄才谈得上删）。
+
+    护栏：候选数超过参与判定的行数的 30% 时判 `anomaly` 并返回空计划 ——
+    A 树枚举不全时会把整库文件误判成「源已删」，这种时候一条都不能删。
+    """
+    out: dict = {"checked": 0, "candidates": 0, "to_delete": [], "anomaly": False,
+                 "skipped_reason": "", "truncated": 0}
+    scanned = 0
+    cand: list[dict] = []
+    for r in (rows or []):
+        scanned += 1
+        if str(getattr(r, "status", "") or "") != "synced":
+            continue
+        sid = str(getattr(r, "source_file_id", "") or "").strip()
+        tid = str(getattr(r, "target_file_id", "") or "").strip()
+        if not sid or not tid or sid in a_file_ids:
+            continue
+        cand.append({"row_id": int(getattr(r, "id", 0) or 0),
+                     "media_id": int(getattr(r, "media_id", 0) or 0),
+                     "target_file_id": tid,
+                     "file_name": str(getattr(r, "file_name", "") or "")})
+    out["checked"] = scanned
+    if not cand:
+        return out
+    if scanned and len(cand) * 10 > scanned * 3:
+        out["anomaly"] = True
+        out["skipped_reason"] = (f"{len(cand)}/{scanned} 行被判为源已删（超三成），"
+                                 "疑似 A 树枚举不完整，本轮不动")
+        return out
+    if len(cand) > max(0, int(max_delete)):
+        out["truncated"] = len(cand) - max(0, int(max_delete))
+        cand = cand[:max(0, int(max_delete))]
+    out["to_delete"] = cand
+    out["candidates"] = len(cand)
+    return out
 
 
 async def backfill_target_file_ids(db: Session, rule: MirrorRule) -> int:

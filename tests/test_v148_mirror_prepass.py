@@ -14,6 +14,38 @@ import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock
+def _items_from_cands(cands, verified=True):
+    """v2.1.70：把 fake 的 candidates 字典反推成 `_collect_b_listing` 的条目形态。
+
+    `_b_file_candidates` 被拆成「遍历 + 构造」两层后，既有用例只 fake 了前者。
+    这里反推并**自校验**——反推对不上就当场报错，而不是让被测代码拿到空清单
+    继续跑出一个看似合理的假绿。
+    """
+    from app.mirror import _candidates_from_items
+    items, seen = [], set()
+    for k, fid in (cands or {}).items():
+        name, size = (k.rsplit(":", 1) if ":" in k else (k, "0"))
+        if not str(size).isdigit():
+            name, size = k, "0"
+        if fid in seen:
+            continue
+        seen.add(fid)
+        items.append({"fileId": fid, "resType": 1,
+                      "fileName": name, "fileSize": int(size)})
+    rebuilt = _candidates_from_items(items)
+    # 只校验 fileId 不丢：部分用例手写的 key 带 ".mkv"（真实输出不会有），
+    # 名字无法逐字还原；这两个用例本身也不依赖查表命中，fileId 在即可。
+    assert set(rebuilt.values()) == {v for v in (cands or {}).values()}, \
+        "candidates 反推丢了 fileId"
+    return items
+
+
+def _with_listing(fn):
+    """让 fake 的 `_b_file_candidates` 同时服务 `_collect_b_listing`。"""
+    async def _listing(api_, media):
+        cands, ver = await fn(api_, media)
+        return _items_from_cands(cands), ver
+    return _listing
 
 import pytest
 from sqlalchemy import create_engine, select
@@ -135,7 +167,8 @@ def test_c_class_full_mirror_deletes_b_and_clears_by_default(env):
 
     async def _bc(api_, media):
         return {}, True
-    mirror._b_file_candidates = _bc  # c 类不查 B，但保险起见 mock
+    mirror._b_file_candidates = _bc
+    mirror._collect_b_listing = _with_listing(_bc)  # c 类不查 B，但保险起见 mock
 
     got, _missing = asyncio.run(mirror.reconcile_mappings_prepass(
         db, rule, nodes, works, api, stats, complete=True))
@@ -211,6 +244,7 @@ def test_b_class_returns_reprocess_key_without_reset(env):
     async def _bc(api_, media):
         return {}, True  # B 库整部为空、verified
     mirror._b_file_candidates = _bc
+    mirror._collect_b_listing = _with_listing(_bc)
     stats = {}
     api = _api()
     got, _missing = asyncio.run(mirror.reconcile_mappings_prepass(
@@ -238,6 +272,7 @@ def test_a_class_single_file_change_not_counted(env):
     async def _bc(api_, media):
         return {"chg1.mkv:999": "B-CHG1"}, True  # B 库有文件
     mirror._b_file_candidates = _bc
+    mirror._collect_b_listing = _with_listing(_bc)
     api = _api()
     got, _missing = asyncio.run(mirror.reconcile_mappings_prepass(
         db, rule, nodes, _works("变化剧"), api, stats, complete=True))
@@ -258,6 +293,7 @@ def test_d_class_unchanged(env):
     async def _bc(api_, media):
         return {"same1.mkv:100": "B-SAME1"}, True
     mirror._b_file_candidates = _bc
+    mirror._collect_b_listing = _with_listing(_bc)
     api = _api()
     got, _missing = asyncio.run(mirror.reconcile_mappings_prepass(
         db, rule, nodes, _works("稳定剧"), api, stats, complete=True))
@@ -299,6 +335,7 @@ def test_a_class_missing_episode_goes_to_missing_keys(env):
         # key 口径与 _b_file_candidates 一致：normalize_work_name("E22.mkv")="e22mkv"
         return {f"{normalize_work_name('E22.mkv')}:100": "B-E22"}, True  # E23 真缺失
     mirror._b_file_candidates = _bc
+    mirror._collect_b_listing = _with_listing(_bc)
 
     got, missing = asyncio.run(mirror.reconcile_mappings_prepass(
         db, rule, nodes, _works("缺集剧"), _api(), stats, complete=True))
@@ -330,6 +367,7 @@ def test_a_class_name_mismatch_not_treated_as_missing(env):
         return {f"{normalize_work_name('R1.mkv')}:100": "B-R1",
                 f"{normalize_work_name('R2.mkv')}:100": "B-R2"}, True
     mirror._b_file_candidates = _bc
+    mirror._collect_b_listing = _with_listing(_bc)
 
     got, missing = asyncio.run(mirror.reconcile_mappings_prepass(
         db, rule, nodes, _works("改名剧"), _api(), stats, complete=True))

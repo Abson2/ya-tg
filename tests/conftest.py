@@ -105,6 +105,25 @@ def freeze_at_period_end(sc2):
 
 
 @pytest.fixture(autouse=True)
+def _restore_mirror_hooks():
+    """v2.1.70：`mirror` 里的列目录入口是测试最常见的 monkeypatch 目标。
+
+    既有用例习惯直接写 `mirror._b_file_candidates = fake`（模块级赋值，不是
+    `monkeypatch.setattr`），跑完不恢复。本版把 `_b_file_candidates` 拆成
+    「遍历」+「构造」两层后，多了一个同样会被 fake 的入口 `_collect_b_listing`；
+    一旦某个用例只 fake 其中一个，后面的用例就会拿到上个用例的假数据 ——
+    典型的跨文件假绿/假红。这里逐用例快照并恢复，两种写法都兜住。
+    """
+    from app import mirror as _mirror
+    _saved = {k: getattr(_mirror, k, None)
+              for k in ("_b_file_candidates", "_collect_b_listing")}
+    yield
+    for _k, _v in _saved.items():
+        if _v is not None:
+            setattr(_mirror, _k, _v)
+
+
+@pytest.fixture(autouse=True)
 def _clear_module_caches():
     """阶段二：识别缓存/内存态是模块级的，必须每用例清理，避免跨用例串扰假失败。
 

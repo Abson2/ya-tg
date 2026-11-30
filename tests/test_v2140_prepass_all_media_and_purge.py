@@ -23,6 +23,38 @@ import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock
+def _items_from_cands(cands, verified=True):
+    """v2.1.70：把 fake 的 candidates 字典反推成 `_collect_b_listing` 的条目形态。
+
+    `_b_file_candidates` 被拆成「遍历 + 构造」两层后，既有用例只 fake 了前者。
+    这里反推并**自校验**——反推对不上就当场报错，而不是让被测代码拿到空清单
+    继续跑出一个看似合理的假绿。
+    """
+    from app.mirror import _candidates_from_items
+    items, seen = [], set()
+    for k, fid in (cands or {}).items():
+        name, size = (k.rsplit(":", 1) if ":" in k else (k, "0"))
+        if not str(size).isdigit():
+            name, size = k, "0"
+        if fid in seen:
+            continue
+        seen.add(fid)
+        items.append({"fileId": fid, "resType": 1,
+                      "fileName": name, "fileSize": int(size)})
+    rebuilt = _candidates_from_items(items)
+    # 只校验 fileId 不丢：部分用例手写的 key 带 ".mkv"（真实输出不会有），
+    # 名字无法逐字还原；这两个用例本身也不依赖查表命中，fileId 在即可。
+    assert set(rebuilt.values()) == {v for v in (cands or {}).values()}, \
+        "candidates 反推丢了 fileId"
+    return items
+
+
+def _with_listing(fn):
+    """让 fake 的 `_b_file_candidates` 同时服务 `_collect_b_listing`。"""
+    async def _listing(api_, media):
+        cands, ver = await fn(api_, media)
+        return _items_from_cands(cands), ver
+    return _listing
 
 import pytest
 from sqlalchemy import create_engine, select
@@ -139,6 +171,7 @@ def test_c_class_covers_media_beyond_max_media(env):
     async def _bc(api_, media):
         return {}, True
     mirror._b_file_candidates = _bc
+    mirror._collect_b_listing = _with_listing(_bc)
 
     _run(db, rule, nodes, works, stats, api=api)
     pp = stats["prepass"]
@@ -167,6 +200,7 @@ def test_b_class_still_limited_by_max_media(env):
     async def _bc(api_, media):
         return {}, True  # B 库整部为空 → 本该判 B 类
     mirror._b_file_candidates = _bc
+    mirror._collect_b_listing = _with_listing(_bc)
 
     stats = {}
     got, _missing = _run(db, rule, nodes, works, stats, api=_api())
@@ -278,6 +312,7 @@ def test_c_class_paused_when_hits_exceed_guard(env):
     async def _bc(api_, media):
         return {}, True
     mirror._b_file_candidates = _bc
+    mirror._collect_b_listing = _with_listing(_bc)
 
     stats = {}
     _run(db, rule, nodes, _works("现存剧"), stats, api=api)
@@ -304,6 +339,7 @@ def test_c_class_runs_when_hits_below_guard(env):
     async def _bc(api_, media):
         return {}, True
     mirror._b_file_candidates = _bc
+    mirror._collect_b_listing = _with_listing(_bc)
 
     stats = {}
     _run(db, rule, nodes, _works("现存剧"), stats, api=api)
