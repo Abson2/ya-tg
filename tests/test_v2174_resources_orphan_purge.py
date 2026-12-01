@@ -229,7 +229,7 @@ def test_end_to_end_deletes_only_confirmed_orphan(env):
     api.delete_files = AsyncMock(return_value={"data": {"taskId": "t"}})
 
     pp = _run_prepass(db, rule, api, nodes=nodes, works=works)
-    # v2.1.75：主循环 extra_version 段删除后会回写 resources 行（标 cleaned），
+    # v2.1.76：主循环 extra_version 段删除后会回写 resources 行（标 cleaned），
     # 资源清单段可能因候选已被清掉而 removed=0；两段任一删除都算达成。
     # 本测试本意是「配对的旧版本被删、正主不删」，合并两段统计同样覆盖。
     ro = pp["resources_orphan_purge"]
@@ -296,11 +296,11 @@ def test_version_lock_v2174():
     import json as _json
     root = Path(__file__).resolve().parents[1]
     main = (root / "backend" / "app" / "main.py").read_text(encoding="utf-8")
-    assert 'version="2.1.75"' in main
-    assert '"version": "2.1.75"' in main
+    assert 'version="2.1.76"' in main
+    assert '"version": "2.1.76"' in main
     app = (root / "frontend" / "src" / "App.vue").read_text(encoding="utf-8")
-    assert "v2.1.75 · Asia/Shanghai" in app
+    assert "v2.1.76 · Asia/Shanghai" in app
     pkg = _json.loads((root / "frontend" / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.1.75"
+    assert pkg["version"] == "2.1.76"
     readme = (root / "README.md").read_text(encoding="utf-8")
-    assert "当前版本：v2.1.75" in readme
+    assert "当前版本：v2.1.76" in readme

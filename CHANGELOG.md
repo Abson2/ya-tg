@@ -6,6 +6,66 @@
 
 > 文档分工：`README.md` 只讲功能、部署与使用；逐版本的变更与修复细节统一写在这里，不写进 README。
 
+## v2.1.76 (2026-12-01)
+
+> 排查「两京十五日（新上映）有更新却没重新推送」，线上只读定位到一条**完整断裂的链路**：
+> 资源事件 → 更新窗口（`SCUpdateWindow`）这一步是通的，但**没有任何代码把窗口转成推送任务**，
+> 全库 6235 个窗口全部停在 `status=open`。本版补上「窗口到期消费」，把补集/追更信号真正变成
+> 一次追更推送，并给足防群推护栏（默认关闭 + 每轮限量 + 幂等）。
+
+### 一、事故现场（线上只读实测，2026-12-01 12:30-21:35）
+- 两京十五日 `work:两京十五日`：`tv/returning`，`release=2026-11-20`、`last_air=2026-11-23`，
+  距 last_air 8 天 < 30 天 → 按 `_new_release_state` **仍算新上映**，会进 instant 候选。
+- 作品有 14 个版本（v1 11-24 → v14 11-30 16:08）；逐版 diff：v11 补 E1-18 多源、
+  v12 补 E19-20、v13 补 E21-26、v14 删 16 个重复源（v2.1.74 清理）。**补集是真更新**。
+- `resources` 46 个成员（26 活动 E1-26 + 16 归档）；`resource_events` 46 条 =
+  45 identified + 1 removed，12-01 09:16 又识别 3 个新集，全部 consumed。
+- `distribution_events` **全库 0 条**；6 轮 scan_done 的 `change_events` 全 0 —— 追更事件通道没触发。
+- `sc_publish_tasks` 仅 2 条 `kind=first`（11-29 03:04 published，priority=900 新上映插队），
+  **无 kind=update**；`push_queue` 2 条 sent 已归档。
+
+### 二、根因：更新窗口是死胡同（四段链路逐环验证）
+1. 补集新集识别成功 → `emit_resource_event(type=identified)` → 分享中心 v2 的
+   `merge_update_windows` 按 `(作品, 10 分钟)` 合并成 `SCUpdateWindow`，把事件 consumed。
+2. 两京留下 **15 个窗口**（11-26~12-01），11-29 14:55 那次 E21-26 六集合并成 1 个窗口
+   （keys=6）——**合并逻辑本身正确**，正是「按批次一次推」想要的效果。
+3. 但全库 6235 个窗口 `status` 全为 `open`，**没有任何代码读窗口生成推送任务**。
+   `run_cycle` 只做 sync → merge → plan → dispatch，窗口合并完就被遗忘。
+4. 新上映 instant 通道只建 `kind=first`（dedup=`work_key:channel:first`），
+   两京已首推 → skip；存量轮转 `_SlotIndex` 也只认 first。已推作品的补集因此永不重推。
+
+### 三、修复：窗口到期消费 `dispatch_update_windows`（share_center_v2.py）
+- 扫描 `status=open AND window_end<=now` 的窗口，按 id 正序（老的先）；每轮限量
+  （`sc_update_window_push_batch` 默认 5），防止 6235 条存量一次性群推。
+- 每窗口建一条 `kind=update` 任务（复用该作品仍有效的首推链接，不建新分享、不占首推名额），
+  建 `QueueItem(status=pending, status_ext=submitted, push_reason=sc_v2, event_id=task.id)`，
+  投递与终态回写沿用 publisher 现成链路。
+- 代表资源按最新快照 `resource_ids_json` 取，复用 `_pick_representative` 挑「已识别+有海报」。
+- 纯 removed/deleted 窗口、无代表资源、无可复用链接 → 跳过并标 consumed，不空转。
+- 窗口处理完标 `status=consumed`，天然幂等；另有 `dedup_key=update-window:<窗口id>:<渠道>` 兜底。
+- **默认关闭**：`sc_update_window_push_enabled=false`，升级后需显式开启才推——
+  这是防「升级瞬间把 6235 条老窗口全部推出去」的总闸。开与限量均可在页面配置。
+
+### 四、B 口径说明（用户确认的另一种「更新」）
+「TMDB 出了新集但库里还没同步」→ 库里无新文件、物理上无可推内容，不该单独触发推送；
+正确路径是等 A 库同步 → 镜像搬到 B → 识别成功 → 走本版窗口通道重推。B 是 A 的前置信号。
+
+### 五、验证（含反证）
+- 新增 `tests/test_v2176_update_window_push.py`（9 项）：默认关不推、到期推 update+队列项、
+  未到期跳过、每轮限量、纯 removed 不推、无链接跳过、重复消费幂等、版本锁。
+- **反证三轮全成功**：撤销默认关→`test_default_disabled_no_push` 红；撤销 consumed 标记→
+  `test_due_window_pushes_update_task` 红；撤销限量→`test_batch_limit` 红（3 窗口一次性全推）。
+  另注：幂等是双保险——即使不标 consumed，dedup_key 兜底也拦住重复建任务。
+- 全量 2593 passed（v2.1.75 的 2584 + 新增 9）；前端 build 通过。
+
+### 六、部署与验证
+- 升级 `IMAGE_TAG=v2.1.76` 重建容器后，**默认不会推**。要启用追更重推，在配置里把
+  `sc_update_window_push_enabled` 设为 true，并按需要调 `sc_update_window_push_batch`（默认 5）。
+- 观察点：审计/`sc_publish_tasks` 出现 `kind=update` 任务；`sc_update_windows` 的
+  `status=consumed` 增长；publisher 日志出现对应渠道的追更投递；`resources` 无新增分享链接。
+- 存量 6235 个 open 窗口按每轮 5 个逐步消化（约 1247 轮），publisher 侧有节奏限流兜底，
+  不会瞬间炸 TG。如需只推新窗口、存量全作废，把存量窗口批量标 consumed 即可（本次未做）。
+- 回滚 `IMAGE_TAG=v2.1.75`。
 ## v2.1.75 (2026-11-30)
 
 > v2.1.74 升级后**清理确实生效**——仙逆 218 个多余版本被真删（审计 files 26240→26022，

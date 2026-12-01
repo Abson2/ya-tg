@@ -1313,7 +1313,7 @@ async def lifespan(app: FastAPI):
         logger.warning("[bot] 退出时轮询状态落库失败（不影响停止）：%s", exc)
 
 
-app = FastAPI(title="Ya-TG", version="2.1.75", lifespan=lifespan)
+app = FastAPI(title="Ya-TG", version="2.1.76", lifespan=lifespan)
 ADMIN = [Depends(check_admin)]
 # 分享中心 v2：所有端点走后台会话鉴权；前端只做管理入口。
 app.include_router(share_center_v2.router, prefix="/api/sc", dependencies=ADMIN)
@@ -1324,7 +1324,7 @@ app.include_router(tg_stats_api.router, prefix="/api/sc", dependencies=ADMIN)
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "timezone": "Asia/Shanghai", "version": "2.1.75", "app": "Ya-TG"}
+    return {"ok": True, "timezone": "Asia/Shanghai", "version": "2.1.76", "app": "Ya-TG"}
 
 
 @app.exception_handler(PoolTimeoutError)
@@ -2492,7 +2492,7 @@ async def _do_mirror_run(post_identify: bool | None, db: Session,
                                      works_done=int(stats.get("media", 0) or 0),
                                      round_stats=_round_stats_from_sync(stats),
                                      a_works=_a_works)
-        # v2.1.75：把多版本清理结果写进审计 detail。此前删了文件但审计只记
+        # v2.1.76：把多版本清理结果写进审计 detail。此前删了文件但审计只记
         # media/new/done/unknown/renamed/pipeline，removed 无落盘点，用户无法
         # 从审计确认清理是否执行（线上 218 个文件被删，审计里一个字都没有）。
         _pp = stats.get("prepass") or {}

@@ -142,6 +142,10 @@ DEFAULTS: dict[str, tuple[str, str]] = {
     # 三者决定的是**同批次内的先后顺序**，不改变任何配额上限。
     "sc_quick_publish_enabled": ("sc_quick_publish_enabled", "true"),
     "sc_update_detect_minutes": ("sc_update_detect_minutes", "10"),
+    # v2.1.76：更新窗口到期消费（补集/追更重推）。默认 false——升级后需显式打开，
+    # 避免 6235 条存量 open 窗口在升级瞬间一次性群推。每轮限量由 batch 控制。
+    "sc_update_window_push_enabled": ("sc_update_window_push_enabled", "false"),
+    "sc_update_window_push_batch": ("sc_update_window_push_batch", "5"),
     "sc_quick_publish_hourly_limit": ("sc_quick_publish_hourly_limit", "3"),
     # v2.1.53（用户原话：「能否让 ai 一键调度后让无作品的分类让作品多的分类做替补，
     # 弥补时段无作品可推的情况」）：空档时段补位。
