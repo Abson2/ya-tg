@@ -6,6 +6,47 @@
 
 > 文档分工：`README.md` 只讲功能、部署与使用；逐版本的变更与修复细节统一写在这里，不写进 README。
 
+## v2.1.77 (2026-12-06)
+
+> 排查「镜像同步卡住」，线上只读定位到根因是**API 连接池被镜像长任务打满**，不是镜像逻辑死锁：
+> 手动「立即同步」是几十分钟的联网长任务，却用 `Depends(get_db)`（API 池），整轮持有 API 池连接；
+> 前端一次 load 的 20+ 并发请求抢同一池 → 打满 → 同步自身拿不到连接失败、页面 `/api/sc/*` 全 503。
+> 本版把 6 个镜像长任务端点改走 job 池，与定时镜像口径一致，两池真正隔离。
+
+### 一、事故现场（线上只读实测，2026-12-06 17:40 CST）
+- 诊断日志原文：`POST /api/mirror/run pool={'job': {'checkedout': 1}, 'api': {'checkedout': 20, 'overflow': 20, 'timeout': 5}}`
+  —— job 池几乎空闲，API 池 10+20 全满、5 秒超时。
+- 随后 6 个 `/api/sc/*` 页面请求全部 `checkedout=19/overflow=19` → 503；页面表现为「同步卡住 + 看板打不开」。
+- 同步自身失败栈：`mirror.py:3447 sync_rule` 读 `rule.batch_status` 时 `QueuePool limit of size 10 overflow 20 reached`；
+  逐作品「处理异常（已跳过）」后整轮「镜像同步异常」。`mirror_tasks` 停在 12-05 20:51，104/114 条 `mirror_events` 未消费。
+- 排除项：py-spy 12 秒 590 采样 0 错误、73% worker 空闲，无死循环/线程泄漏；`_job_share_center` 的 skipped 是并发表现非根因。
+
+### 二、根因：同一条镜像逻辑，定时走 job 池、手动走 API 池（不对称）
+- 定时镜像 `_scheduled_mirror` 用 `SessionLocal()`（job 池），长任务不影响页面。
+- 手动 `/api/mirror/run` 及 retry/rename/poll/cleanup 用 `Depends(get_db)`（API 池，10+20/5s），
+  几十分钟联网长任务一直占着 API 池连接，把专供前端快速请求的池耗尽。
+
+### 三、修复：新增 `get_job_db()`，6 个镜像长任务端点改走 job 池
+- `db.py` 新增 `get_job_db()`（bind `SessionLocal`/job 池，finally close），与 `get_db`（API 池）分工明确。
+- `main.py` 6 个持 `_mirror_guard()` 的端点 `Depends(get_db)` → `Depends(get_job_db)`：
+  `/api/mirror/run`、`/api/mirror/retry/files`、`/api/mirror/retry/dirs`、`/api/mirror/rename`、
+  `/api/mirror/tasks/poll`、`/api/mirror/cleanup`。
+- 短查询端点（mirror_status / batch_status / config / overview 等）保持 `get_db`（API 池）不变。
+- 前端契约不变，无需改页面。
+
+### 四、验证（含反证）
+- 新增 `tests/test_v2177_mirror_long_task_pool.py`（7 项）：get_job_db 走 job 池、退出必 close、
+  get_db 仍在 API 池、6 个长任务端点均用 get_job_db、短查询端点仍用 get_db、导入与计数守门。
+- 反证：回退源码后 5 项变红（get_job_db 不存在 / 长任务端点仍用 get_db / 计数为 0），
+  另 2 项「短查询仍用 API 池」本就不受改动影响、保持绿；恢复后相关 31 项全绿。
+- 全量 2600 passed（v2.1.76 的 2593 + 新增 7）；前端 build 通过。
+
+### 五、部署与验证
+- 升级 `IMAGE_TAG=v2.1.77` 重建容器。改动只在长任务入口的会话来源，**需重新触发一次镜像同步**才验证效果
+  （当前页面看到的「卡住」是历史失败结果，发布不自动补跑失败轮次）。
+- 观察点：点「立即同步」期间再用页面，API 池不再被打满（`/api/sc/*` 全 200、无 503）；
+  诊断日志 `pool=` 里 API 池 checkedout 远低于 20；镜像同步正常跑完，`mirror_tasks` 出现新记录。
+- 回滚 `IMAGE_TAG=v2.1.76`。
 ## v2.1.76 (2026-12-01)
 
 > 排查「两京十五日（新上映）有更新却没重新推送」，线上只读定位到一条**完整断裂的链路**：

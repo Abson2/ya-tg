@@ -30,7 +30,7 @@ from . import (admin_session, ai_assist, async_scan_state, bot_listener,
                mem_trim, mirror, mirror_batch, runtime_config, share_center_v2,
                tg_stats, tg_stats_api, tg_stats_service, tgto, tmdb)
 from .config import VALID_DURATIONS, settings
-from .db import DEFAULT_TEMPLATE, TEMPLATE_PRESETS, Base, SessionLocal, get_db, json_dumps, migrate, engine, pool_status
+from .db import DEFAULT_TEMPLATE, TEMPLATE_PRESETS, Base, SessionLocal, get_db, get_job_db, json_dumps, migrate, engine, pool_status
 from .guangya import (GuangYaError, GuangYaOpenAPI, GuangYaShareClient, GuangYaWebFiles,
                       WebFileError, create_share_parsed)
 from .identify_batch import count_pending, mark_attempted, select_identify_batch
@@ -1313,7 +1313,7 @@ async def lifespan(app: FastAPI):
         logger.warning("[bot] 退出时轮询状态落库失败（不影响停止）：%s", exc)
 
 
-app = FastAPI(title="Ya-TG", version="2.1.76", lifespan=lifespan)
+app = FastAPI(title="Ya-TG", version="2.1.77", lifespan=lifespan)
 ADMIN = [Depends(check_admin)]
 # 分享中心 v2：所有端点走后台会话鉴权；前端只做管理入口。
 app.include_router(share_center_v2.router, prefix="/api/sc", dependencies=ADMIN)
@@ -1324,7 +1324,7 @@ app.include_router(tg_stats_api.router, prefix="/api/sc", dependencies=ADMIN)
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "timezone": "Asia/Shanghai", "version": "2.1.76", "app": "Ya-TG"}
+    return {"ok": True, "timezone": "Asia/Shanghai", "version": "2.1.77", "app": "Ya-TG"}
 
 
 @app.exception_handler(PoolTimeoutError)
@@ -2541,11 +2541,15 @@ async def _do_mirror_run(post_identify: bool | None, db: Session,
 
 @app.post("/api/mirror/run", dependencies=ADMIN)
 async def mirror_run(post_identify: bool | None = None, strict: bool = False,
-                     db: Session = Depends(get_db)):
+                     db: Session = Depends(get_job_db)):
     """v0.8.9：立即同步入口加互斥；重复点击直接 409，不让长任务排队堆积。
 
     v2.1.13：严格顺序引擎已移除，只剩一套复制路径。`strict` 参数保留仅为
     兼容旧前端/旧脚本（`?strict=1` 仍然能调通），传入后不再改变任何行为。
+
+    v2.1.77：改用 job 池（get_job_db）。这是几十分钟的联网长任务，若占 API 池，
+    前端并发请求会把 API 池打满 → 同步自身拿不到连接失败、页面 503。与定时路径
+    `_scheduled_mirror`（SessionLocal/job 池）口径一致。
     """
     with _mirror_guard():
         return await _do_mirror_run(post_identify, db, strict=strict)
@@ -2577,14 +2581,14 @@ async def _do_mirror_retry_files(p: MirrorRetryInput, post_identify: bool | None
 
 @app.post("/api/mirror/retry/files", dependencies=ADMIN)
 async def mirror_retry_files(p: MirrorRetryInput, post_identify: bool | None = None,
-                             db: Session = Depends(get_db)):
+                             db: Session = Depends(get_job_db)):
     """v0.9.17.2：勾选失败文件定向重发复制；不扫全库。与同步/改名共用互斥锁。"""
     with _mirror_guard():
         return await _do_mirror_retry_files(p, post_identify, db)
 
 
 @app.post("/api/mirror/retry/dirs", dependencies=ADMIN)
-async def mirror_retry_dirs(p: MirrorRetryInput, db: Session = Depends(get_db)):
+async def mirror_retry_dirs(p: MirrorRetryInput, db: Session = Depends(get_job_db)):
     """v0.9.17.2：勾选失败目录定向重建（create_dir）；不扫全库。"""
     r = _mirror_rule(db)
     if not r:
@@ -2642,7 +2646,7 @@ async def _do_mirror_rename_files(force: bool, db: Session) -> dict:
 
 
 @app.post("/api/mirror/rename", dependencies=ADMIN)
-async def mirror_rename_files(force: bool = False, db: Session = Depends(get_db)):
+async def mirror_rename_files(force: bool = False, db: Session = Depends(get_job_db)):
     """v0.8.9：与「立即同步」共用互斥锁，避免两个长任务并发拖死管理页。"""
     with _mirror_guard():
         return await _do_mirror_rename_files(force, db)
@@ -2709,14 +2713,14 @@ async def _do_mirror_poll_tasks(db: Session) -> dict:
 
 
 @app.post("/api/mirror/tasks/poll", dependencies=ADMIN)
-async def mirror_poll_tasks(db: Session = Depends(get_db)):
+async def mirror_poll_tasks(db: Session = Depends(get_job_db)):
     """v0.8.9：任务轮询也会触发改名，纳入同一把互斥锁。"""
     with _mirror_guard():
         return await _do_mirror_poll_tasks(db)
 
 
 @app.post("/api/mirror/cleanup", dependencies=ADMIN)
-async def mirror_cleanup(p: MirrorCleanupInput, db: Session = Depends(get_db)):
+async def mirror_cleanup(p: MirrorCleanupInput, db: Session = Depends(get_job_db)):
     """v2.1.11：统一的「清理无效」端点——把三个清单模块的清理动作收敛到一处。
 
     此前管理页有三个语义重叠的清理按钮（清理无效映射 / 清空已清理映射 /

@@ -290,6 +290,26 @@ def get_db():
         db.close()
 
 
+def get_job_db():
+    """长任务 HTTP 端点的 DB 会话 —— bind 到 job 池（SessionLocal）。
+
+    v2.1.77：镜像同步/重试/改名/轮询这类端点跑的是几十分钟的联网长任务，
+    此前用 `get_db`（API 池）会在整轮期间一直占着 API 池连接；前端一次 load
+    的 20+ 并发请求再抢同一池，就把 API 池打满（10+20 overflow、5s timeout），
+    表现为「镜像同步卡住 + 页面 /api/sc/* 全 503」。真机 2026-12-06 17:40 实测：
+    `POST /api/mirror/run` 触发连接池耗尽时 job 池 checkedout=1、API 池 checkedout=20。
+
+    改为走 job 池后：长任务只占 job 池（8+8、15s 耐心），API 池专门服务前端
+    快速请求，两池真正隔离。定时镜像 `_scheduled_mirror` 本来就用 `SessionLocal()`
+    （job 池），此改动让手动路径与定时路径口径一致。
+    """
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
 def pool_status() -> dict:
     """两个连接池的实时占用，池满/超时时打日志用（v2.1.54）。
 
