@@ -1767,6 +1767,25 @@ def _lookup_b_file(candidates: dict[str, str], row: MirrorFile) -> str:
     return ""
 
 
+def _b_file_visible(candidates: dict[str, str], row: MirrorFile) -> bool:
+    """v2.1.79：B 库可见性判据 = 名字命中 OR 已记录 target_file_id 命中实列。
+
+    真机事故（2026-11-24/11-26，百炼成神 tmdb-213791 / 纳妾记）：文件在 B 库
+    早已按英文名改名成功，但 mirror_files.target_name 为空、file_name 仍是中文
+    A 库原名、rename_status=pending_visible。此时按名字查必然 miss（B 库已是
+    英文名），行在 rename_mirror_files 的可见性分流里被提前剔除，永远走不到
+    「cur == 目标名 → _mark_rename_done 自愈」分支，镜像同步页长期挂假待办。
+
+    判据只认本次 B 库列目录（candidates）里真实存在的 fileId；不拿 DB 里可能
+    过期的 target_file_id 冒险——fileId 不在实列里仍返回 False，行保持
+    pending_visible 等下一轮复查，绝不瞎发改名请求。
+    """
+    if _lookup_b_file(candidates, row):
+        return True
+    fid = str(getattr(row, "target_file_id", "") or "").strip()
+    return bool(fid and fid in set(candidates.values()))
+
+
 def _dir_name(item: dict) -> str:
     for key in ("fileName", "name", "file_name", "folderName"):
         v = item.get(key)
@@ -3955,7 +3974,7 @@ async def _visible_b_candidates(api: "GuangYaWebFiles", media: MirrorMedia,
     verified = False
     for attempt in range(RENAME_VISIBILITY_RECHECKS + 1):
         candidates, verified = await _b_file_candidates(api, media)
-        if verified and rows and all(_lookup_b_file(candidates, row) for row in rows):
+        if verified and rows and all(_b_file_visible(candidates, row) for row in rows):
             return candidates, True, True
         if attempt < RENAME_VISIBILITY_RECHECKS:
             await asyncio.sleep(RENAME_VISIBILITY_SETTLE_SECONDS)
@@ -4420,8 +4439,8 @@ async def rename_mirror_files(db: Session, rule: MirrorRule, *,
             db.commit()
             stats["waiting_visible"] += len(rows)
             continue
-        visible_rows = [r for r in rows if _lookup_b_file(candidates, r)]
-        invisible_rows = [r for r in rows if not _lookup_b_file(candidates, r)]
+        visible_rows = [r for r in rows if _b_file_visible(candidates, r)]
+        invisible_rows = [r for r in rows if not _b_file_visible(candidates, r)]
         for row in invisible_rows:
             row.rename_status = "pending_visible"
             row.rename_error = "B 库列目录暂未命中该文件（可能尚未可见），下一轮自动重试"

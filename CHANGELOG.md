@@ -6,6 +6,49 @@
 
 > 文档分工：`README.md` 只讲功能、部署与使用；逐版本的变更与修复细节统一写在这里，不写进 README。
 
+## v2.1.79 (2026-12-06)
+
+> 排查「镜像同步模块仍挂 3 个待改名（百炼成神 tmdb-213791 等）」。线上只读实测确认：这 3 个文件
+> 在 B 库早已按英文名改名成功，只是 `mirror_files.target_name` 为空、`rename_status` 卡在
+> `pending_visible`，是**状态未回写的假待办**。根子在可见性判据只按文件名查、不认已改名的
+> `target_file_id`，导致行被提前剔除，永远走不到自愈分支。本版让可见性判据认 B 库实列里的
+> fileId，命中后落回已有的自愈逻辑，不重复发改名请求。
+
+### 一、事故现场（线上只读实测，2026-12-06 复核）
+- 3 行：`mirror_files` id 1275/1276（media 198 百炼成神 S01E42/E36）、14269（media 477 纳妾记 S03E17）。
+- 共性：`target_name=''`、`rename_status='pending_visible'`、
+  `rename_error='B 库列目录暂未命中该文件（可能尚未可见），下一轮自动重试'`，updated_at 停在 11-24/11-26。
+- 按 `target_file_id` 查 `resources`：3 个 B 库文件都在，实际名已是英文名
+  `Apotheosis.2022.S01E36/E42...`、`Legend of the Concubinage.2015.S03E17...`，
+  `identify_status=identified`、`clean_state=''`。即「已改名成功，DB 状态没跟上」，不是缺文件。
+
+### 二、根因
+- `mirror.py` 的 `visible_rows` / `_visible_b_candidates` 只用 `_lookup_b_file()` 按
+  `target_name`/`file_name` 查 B 库列目录；这 3 行 `target_name` 空、`file_name` 还是 A 库中文名，
+  而 B 库实际已是英文名 → 判 invisible 标 `pending_visible`，被提前剔除。
+- 因此永远走不到 `mirror.py` 里「`cur == 目标名 → _mark_rename_done` 自愈」分支，假待办长期挂起。
+- 属于长期状态机边角，非 v2.1.78 引入。
+
+### 三、修复：可见性判据认 fileId，落回已有自愈
+- 新增 `_b_file_visible()`：可见 = 名字命中 **或** 该行 `target_file_id` 命中本次 B 库实列
+  （`candidates.values()`）；只认本次真实列目录里的 fileId，过期 ID 不冒险、不瞎发改名请求。
+- `_visible_b_candidates` 与 `rename_mirror_files` 的 visible/invisible 分流各替换 1 处；
+  `_lookup_b_file` 本体不动，避免影响回填等其它调用方。
+- 命中后落回已有的 `_mark_rename_done` 自愈分支：回写 `target_name` + `rename_status=done` + 清错误位，
+  不发重复 rename；fileId 仍中文时照常改名，目标名被占用时走冲突后缀不抢占。
+
+### 四、验证（含反证）
+- 新增 tests/test_v2179_pending_visible_by_file_id.py（5 项）：按 fileId 命中自愈 done 不发 rename /
+  fileId 不在实列仍 pending / 命中仍中文照常 rename / 目标名被占不抢占 / 纯名字查找确实 miss。
+- 反证：旧代码（未加 `_b_file_visible`）下 `test_pending_visible_by_file_id_self_heals_done` 1 red
+  （`rename_status='pending_visible'` ≠ `done`），其余 4 项 green；修复后 5/5 green。
+- 改名存量回归 86 passed；全量 2611 passed, 14 warnings（v2.1.78 为 2606，新增 5）。
+
+### 五、部署与验证
+- 升级 `IMAGE_TAG=v2.1.79` 重建容器。无需改任何配置、无需动线上数据。
+- 验证方式：后台「待改名复查」下一轮自动把这 3 行自愈为 done——观察镜像同步模块待改名数归零、
+  这 3 行 `target_name` 回写英文名、`rename_status=done`，且光鸭日志无这 3 个 fileId 的重复 rename 请求。
+- 回滚 `IMAGE_TAG=v2.1.78`。
 ## v2.1.78 (2026-12-06)
 
 > 排查「古乐风华录剧集更新后没有再次推送」。线上只读实测确认：识别事件、版本快照、窗口合并都正常，
