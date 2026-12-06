@@ -1598,6 +1598,10 @@ def merge_update_windows(db: Session, window_seconds: int = 0) -> dict[str, int]
         select(ResourceEvent).where(ResourceEvent.consumed_at.is_(None)).order_by(ResourceEvent.id)
     ).all())
     merged = 0
+    # v2.1.78：新产生的 identified/restored 事件不能只合并成 open 窗口就结束。
+    # 这里只记「本轮真正新增事件的作品键」，消费完统一即时追更；存量 open 窗口
+    # 仍由 dispatch_update_windows + sc_update_window_push_enabled 显式控制，避免群推。
+    touched_keys: set[str] = set()
     for ev in events:
         work_key = ev.work_key or ""
         if not work_key:
@@ -1649,8 +1653,29 @@ def merge_update_windows(db: Session, window_seconds: int = 0) -> dict[str, int]
             db.flush()
         ev.consumed_at = now
         merged += 1
+        touched_keys.add(work_key)
     db.commit()
-    return {"events_merged": merged}
+
+    result = {"events_merged": merged}
+    # v2.1.78：即时追更只消费「本轮新事件落到的窗口」；不碰历史存量窗口。
+    # 存量排期优先（prefer_backlog）整条追更通道停用，口径与 process_change_events 一致。
+    if touched_keys and not update_push_suppressed(db):
+        live = {"windows": 0, "pushed": 0, "skipped": 0, "consumed": 0}
+        for wk in sorted(touched_keys):
+            win = db.scalar(
+                select(SCUpdateWindow).where(SCUpdateWindow.work_key == wk,
+                                             SCUpdateWindow.status == "open")
+                .order_by(SCUpdateWindow.id.desc())
+            )
+            if win is None:
+                continue
+            one = _dispatch_update_window(db, win)
+            for k, v in one.items():
+                live[k] = int(live.get(k, 0)) + int(v)
+        result["live_push"] = live
+        if live.get("pushed"):
+            logger.info("[share_center_v2] 新入库/追更即时推送 %s 部窗口", live["pushed"])
+    return result
 
 
 # v2.1.76：更新窗口到期消费——把「已合并但从未转推送」的 SCUpdateWindow 变成一次追更推送。
@@ -1661,6 +1686,145 @@ def merge_update_windows(db: Session, window_seconds: int = 0) -> dict[str, int]
 UPDATE_WINDOW_PUSH_ENABLED_KEY = "sc_update_window_push_enabled"
 UPDATE_WINDOW_BATCH_KEY = "sc_update_window_push_batch"
 UPDATE_WINDOW_CONSUMED = "consumed"
+
+
+def _dispatch_update_window(db: Session, win: SCUpdateWindow) -> dict[str, int]:
+    """把一个更新窗口转成一次追更推送（每窗口一条，窗口即「一批补集」）。
+
+    v2.1.78 抽出单窗口内核：`dispatch_update_windows` 用它消费**到期存量窗口**，
+    `merge_update_windows` 用它即时消费**本轮新事件窗口**。两者共用同一套
+    「代表资源 → 复用有效分享链接 → update 任务 + 队列项 → 窗口 consumed」逻辑，
+    但入口边界完全不同：存量仍受开关/batch 约束，新事件不受存量开关影响。
+    """
+    stats = {"windows": 0, "pushed": 0, "skipped": 0, "consumed": 0}
+    if win is None or str(getattr(win, "status", "") or "") != "open":
+        return stats
+    stats["windows"] += 1
+    now = utcnow()
+    wk = str(win.work_key or "")
+    # 纯 removed/deleted 窗口是「链接失效」信号（merge 阶段已处理），不触发推送。
+    keys = []
+    try:
+        keys = json.loads(win.event_keys_json or "[]")
+    except Exception:
+        pass
+    non_removed = [k for k in keys if not str(k).startswith(("removed|", "deleted|"))]
+    if not wk or not non_removed:
+        win.status = UPDATE_WINDOW_CONSUMED
+        stats["consumed"] += 1
+        stats["skipped"] += 1
+        db.commit()
+        return stats
+
+    # 幂等：窗口一旦标 consumed 就不会再被捞起，天然幂等；
+    # 另以 dedup_key 兜底（同窗口重复消费也不重复建清单项）。
+    win_dedup = f"update-window:{win.id}"[:255]
+
+    # 代表资源：按该作品最新快照的 resource_ids_json 取，再挑「已识别+有海报」。
+    # 作品键形式多样（work:标题 / tmdb id），不能靠标题字符串去猜资源。
+    lv = db.scalar(select(SCLibraryVersion).where(SCLibraryVersion.work_key == wk)
+                   .order_by(SCLibraryVersion.id.desc()))
+    res_rows: list = []
+    if lv is not None:
+        rids = []
+        try:
+            rids = json.loads(lv.resource_ids_json or "[]")
+        except Exception:
+            pass
+        if rids:
+            res_rows = list(db.scalars(select(Resource).where(Resource.id.in_(rids))).all())
+    rep = _pick_representative(res_rows)
+    if rep is None or not str(getattr(rep, "poster_path", "") or "").strip():
+        win.status = UPDATE_WINDOW_CONSUMED
+        stats["consumed"] += 1
+        stats["skipped"] += 1
+        db.commit()
+        return stats
+
+    # 复用该作品仍有效的分享链接
+    shared = db.scalar(select(SCPublishTask).where(
+        SCPublishTask.work_key == wk,
+        SCPublishTask.share_url.isnot(None), SCPublishTask.share_url != "",
+        SCPublishTask.link_state.notin_(INVALID_LINK_STATES),
+    ).order_by(SCPublishTask.id.desc()))
+    share_url = str(getattr(shared, "share_url", "") or "") if shared else ""
+    if not share_url:
+        # 无链可复用：不建分享（追更通道只做重推，不建链），跳过
+        win.status = UPDATE_WINDOW_CONSUMED
+        stats["consumed"] += 1
+        stats["skipped"] += 1
+        db.commit()
+        return stats
+
+    channels = list(db.scalars(select(Channel).where(Channel.enabled.is_(True))).all())
+    if not channels:
+        win.status = UPDATE_WINDOW_CONSUMED
+        stats["consumed"] += 1
+        stats["skipped"] += 1
+        db.commit()
+        return stats
+
+    version = _active_version(db)
+    version_id = int(version.id) if version else 0
+    push_list = _day_list(db, "update", "追更", version_id)
+    ownership = db.scalar(select(SCWorkCategory).where(SCWorkCategory.work_key == wk))
+    category_key = str(ownership.category_key if ownership else "") or "genre:unknown"
+    built = False
+    for channel in channels:
+        ch_id = int(channel.id or 0)
+        if not ch_id:
+            continue
+        chat_id = str(channel.chat_id or "")
+        # 每个窗口每渠道一条 dedup；用窗口 id + 渠道合并
+        dedup = f"{win_dedup}:{ch_id}"[:255]
+        if db.scalar(select(SCPushListItem).where(SCPushListItem.dedup_key == dedup)):
+            continue
+        item = SCPushListItem(
+            list_id=push_list.id, work_key=wk,
+            library_version_id=int(db.scalar(
+                select(SCLibraryVersion.id).where(SCLibraryVersion.work_key == wk)
+                .order_by(SCLibraryVersion.id.desc())) or 0),
+            category_key=category_key,
+            target_type="group" if chat_id.startswith("-") else "channel",
+            bot_id=channel.bot_id or 0, chat_id=chat_id,
+            dedup_key=dedup, source_kind="update", status="planned",
+        )
+        db.add(item)
+        db.flush()
+        task = SCPublishTask(
+            list_item_id=item.id, work_key=wk, plan_version_id=version_id,
+            kind=UPDATE_TASK_KIND, status="submitted", priority=0,
+            scheduled_at=now, share_url=share_url, link_state="active",
+        )
+        db.add(task)
+        db.flush()
+        # 建队列项并置 submitted，由 publisher 投递并回写
+        q = db.scalar(select(QueueItem).where(
+            QueueItem.resource_id == rep.id, QueueItem.channel_id == ch_id))
+        if q is None:
+            q = QueueItem(resource_id=int(rep.id), channel_id=ch_id)
+            db.add(q)
+            db.flush()
+        q.status = "pending"
+        q.status_ext = "submitted"
+        q.attempts = 0
+        q.error = ""
+        q.next_retry_at = None
+        q.share_task_id = 0
+        q.push_reason = "sc_v2"
+        q.event_id = int(task.id)
+        q.accept_worker = ""
+        q.accepted_at = None
+        built = True
+    win.status = UPDATE_WINDOW_CONSUMED
+    stats["consumed"] += 1
+    if built:
+        stats["pushed"] += 1
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+    return stats
 
 
 def dispatch_update_windows(db: Session, *, limit: int | None = None) -> dict[str, int]:
@@ -1675,7 +1839,9 @@ def dispatch_update_windows(db: Session, *, limit: int | None = None) -> dict[st
       - 无代表资源 / 无可复用链接 / 纯 removed 窗口 → 跳过并把窗口标记 consumed（不空转）；
       - 队列项 `push_reason=sc_v2` + `event_id=task.id`，投递由 publisher 回写（同 register_update_task）。
 
-    开关 `sc_update_window_push_enabled` 默认 false：升级后需显式打开才推，避免静默群推。
+    v2.1.78：这里只处理**存量到期窗口**；新入库/追更事件由 `merge_update_windows`
+    在落窗当轮即时调用 `_dispatch_update_window`，不受本开关约束。开关
+    `sc_update_window_push_enabled` 默认 false，避免升级瞬间 6000+ 存量窗口群推。
     """
     stats = {"windows": 0, "pushed": 0, "skipped": 0, "consumed": 0}
     try:
@@ -1695,130 +1861,10 @@ def dispatch_update_windows(db: Session, *, limit: int | None = None) -> dict[st
         .where(SCUpdateWindow.status == "open", SCUpdateWindow.window_end <= now)
         .order_by(SCUpdateWindow.id).limit(limit)
     ).all())
-    if not windows:
-        return stats
-
     for win in windows:
-        stats["windows"] += 1
-        wk = str(win.work_key or "")
-        # 纯 removed/deleted 窗口是「链接失效」信号（merge 阶段已处理），不触发推送。
-        keys = []
-        try:
-            keys = json.loads(win.event_keys_json or "[]")
-        except Exception:
-            pass
-        non_removed = [k for k in keys if not str(k).startswith(("removed|", "deleted|"))]
-        if not wk or not non_removed:
-            win.status = UPDATE_WINDOW_CONSUMED
-            stats["consumed"] += 1
-            stats["skipped"] += 1
-            continue
-
-        # 幂等：窗口一旦标 consumed 就不会再被捞起，天然幂等；
-        # 另以 dedup_key 兜底（同窗口重复消费也不重复建清单项）。
-        win_dedup = f"update-window:{win.id}"[:255]
-
-        # 代表资源：按该作品最新快照的 resource_ids_json 取，再挑「已识别+有海报」。
-        # 作品键形式多样（work:标题 / tmdb id），不能靠标题字符串去猜资源。
-        lv = db.scalar(select(SCLibraryVersion).where(SCLibraryVersion.work_key == wk)
-                       .order_by(SCLibraryVersion.id.desc()))
-        res_rows: list = []
-        if lv is not None:
-            rids = []
-            try:
-                rids = json.loads(lv.resource_ids_json or "[]")
-            except Exception:
-                pass
-            if rids:
-                res_rows = list(db.scalars(select(Resource).where(Resource.id.in_(rids))).all())
-        rep = _pick_representative(res_rows)
-        if rep is None or not str(getattr(rep, "poster_path", "") or "").strip():
-            win.status = UPDATE_WINDOW_CONSUMED
-            stats["consumed"] += 1
-            stats["skipped"] += 1
-            continue
-
-        # 复用该作品仍有效的分享链接
-        shared = db.scalar(select(SCPublishTask).where(
-            SCPublishTask.work_key == wk,
-            SCPublishTask.share_url.isnot(None), SCPublishTask.share_url != "",
-            SCPublishTask.link_state.notin_(INVALID_LINK_STATES),
-        ).order_by(SCPublishTask.id.desc()))
-        share_url = str(getattr(shared, "share_url", "") or "") if shared else ""
-        if not share_url:
-            # 无链可复用：不建分享（窗口通道只做重推，不建链），跳过
-            win.status = UPDATE_WINDOW_CONSUMED
-            stats["consumed"] += 1
-            stats["skipped"] += 1
-            continue
-
-        channels = db.scalars(select(Channel).where(Channel.enabled.is_(True))).all()
-        if not channels:
-            win.status = UPDATE_WINDOW_CONSUMED
-            stats["consumed"] += 1
-            stats["skipped"] += 1
-            continue
-
-        version = _active_version(db)
-        version_id = int(version.id) if version else 0
-        push_list = _day_list(db, "update", "追更", version_id)
-        ownership = db.scalar(select(SCWorkCategory).where(SCWorkCategory.work_key == wk))
-        category_key = str(ownership.category_key if ownership else "") or "genre:unknown"
-        built = False
-        for idx, channel in enumerate(channels):
-            ch_id = int(channel.id or 0)
-            if not ch_id:
-                continue
-            chat_id = str(channel.chat_id or "")
-            # 每个窗口每渠道一条 dedup；用 widow id + 渠道合并
-            dedup = f"{win_dedup}:{ch_id}"[:255]
-            if db.scalar(select(SCPushListItem).where(SCPushListItem.dedup_key == dedup)):
-                continue
-            item = SCPushListItem(
-                list_id=push_list.id, work_key=wk,
-                library_version_id=int(db.scalar(
-                    select(SCLibraryVersion.id).where(SCLibraryVersion.work_key == wk)
-                    .order_by(SCLibraryVersion.id.desc())) or 0),
-                category_key=category_key,
-                target_type="group" if chat_id.startswith("-") else "channel",
-                bot_id=channel.bot_id or 0, chat_id=chat_id,
-                dedup_key=dedup, source_kind="update", status="planned",
-            )
-            db.add(item)
-            db.flush()
-            task = SCPublishTask(
-                list_item_id=item.id, work_key=wk, plan_version_id=version_id,
-                kind=UPDATE_TASK_KIND, status="submitted", priority=0,
-                scheduled_at=now, share_url=share_url, link_state="active",
-            )
-            db.add(task)
-            db.flush()
-            # 建队列项并置 submitted，由 publisher 投递并回写
-            q = db.scalar(select(QueueItem).where(
-                QueueItem.resource_id == rep.id, QueueItem.channel_id == ch_id))
-            if q is None:
-                q = QueueItem(resource_id=int(rep.id), channel_id=ch_id)
-                db.add(q)
-                db.flush()
-            q.status = "pending"
-            q.status_ext = "submitted"
-            q.attempts = 0
-            q.error = ""
-            q.next_retry_at = None
-            q.share_task_id = 0
-            q.push_reason = "sc_v2"
-            q.event_id = int(task.id)
-            q.accept_worker = ""
-            q.accepted_at = None
-            built = True
-        win.status = UPDATE_WINDOW_CONSUMED
-        stats["consumed"] += 1
-        if built:
-            stats["pushed"] += 1
-        try:
-            db.commit()
-        except Exception:
-            db.rollback()
+        one = _dispatch_update_window(db, win)
+        for k, v in one.items():
+            stats[k] = int(stats.get(k, 0)) + int(v)
     return stats
 
 

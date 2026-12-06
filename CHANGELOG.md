@@ -6,6 +6,46 @@
 
 > 文档分工：`README.md` 只讲功能、部署与使用；逐版本的变更与修复细节统一写在这里，不写进 README。
 
+## v2.1.78 (2026-12-06)
+
+> 排查「古乐风华录剧集更新后没有再次推送」。线上只读实测确认：识别事件、版本快照、窗口合并都正常，
+> 但 identified 事件被 `merge_update_windows()` 合并进 `sc_update_windows` 后就被标记 consumed，
+> 而 `sc_update_window_push_enabled=false` 让窗口没有转成 update 任务，因此没有再次推送。
+> 冲突策略保持 `prefer_release`（用户确认此前「新入库优先」是记错），不改口径。本版只让**本轮新产生的
+> 更新事件**即时转成追更并复用分享链接；存量 open 窗口仍默认不推，避免 6272 条历史窗口群推。
+
+### 一、事故现场（线上只读实测，2026-12-06 13:20–21:48 CST）
+- `resources` 28021/28022 = 古乐风华录 S01E18/E17，13:20:06 入库；identified 事件 29632/29635 带频道+群目标。
+- `sc_library_versions` id 1361 于 13:20:11 把 28021/28022 纳入快照。
+- 两条事件合并为 `sc_update_windows` id 6273（13:20:11→13:30:11），13:34 查询仍 `open`。
+- `sc_publish_tasks` 只有 11-29 两条 `first/published`，没有 `update`；`push_queue` 按 28021/28022 查询 0 行。
+- 生效配置：`sc_conflict_policy=prefer_release`、`sc_update_window_push_enabled=false`、`sc_update_window_push_batch=5`。
+
+### 二、根因与边界
+- v2.1.76 已补「到期窗口 → update 任务」消费端，但默认关，专门防 6235 条存量窗口升级瞬间群推。
+- v2 链上 identified 事件没有走旧链 `process_change_events` 的追更复活队列通道，导致新事件也只落在窗口里。
+- 全库窗口此时 6273 条均为 open/overdue，古乐窗口 id 6273 排最尾；直接开全局开关不能解决本次，反而先推历史存量。
+
+### 三、修复：新事件即时追更，存量窗口不动
+- `share_center_v2.py` 抽出 `_dispatch_update_window()`，统一「代表资源 → 复用有效分享链接 → update 任务 + 队列项 → 窗口 consumed」。
+- `merge_update_windows()` 只对本轮 `touched_keys`（identified/restored 事件落到的窗口）当轮即时消费；
+  新窗口不必等 `window_end`，也不受 `sc_update_window_push_enabled` 影响。
+- `dispatch_update_windows()` 继续只处理到期存量窗口，仍受开关 + batch 约束；本次不改存量口径。
+- `prefer_backlog` 仍整条停用追更；无可复用分享链接时窗口 consumed + skipped，不新建分享、不建任务。
+
+### 四、验证（含反证与线上定向补推）
+- 新增 tests/test_v2178_identified_update_push.py（6 项）：开关关闭仍即时追更、复用链接、同批多事件只推一次、
+  prefer_backlog 拦截、存量窗口不碰、无链接跳过。
+- 反证：把即时分支改成 `if False` 后 5 red / 1 green；恢复后相关 15 passed。
+- 全量 2606 passed, 14 warnings（v2.1.77 为 2600，新增 6）；前端 build 通过。
+- 线上窗口 6273 已定向补推并验证投递：update 任务 2285/2286 published，队列 1354/1355 sent，
+  Telegram message_id 1268/886；复用原首推链接，未新建分享，未碰其余窗口。
+
+### 五、部署与验证
+- 升级 `IMAGE_TAG=v2.1.78` 重建容器。无需改 `sc_conflict_policy`，无需打开 `sc_update_window_push_enabled`。
+- 验证方式：新增剧集识别后，观察 `sc_update_windows` 新窗口为 `consumed`，`sc_publish_tasks` 出现 `kind=update`，
+  队列项 `push_reason=sc_v2` 并 sent，分享链接复用且不新增。
+- 回滚 `IMAGE_TAG=v2.1.77`。
 ## v2.1.77 (2026-12-06)
 
 > 排查「镜像同步卡住」，线上只读定位到根因是**API 连接池被镜像长任务打满**，不是镜像逻辑死锁：
