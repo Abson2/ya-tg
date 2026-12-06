@@ -78,13 +78,28 @@ def _core_variants(core: str) -> list[str]:
     """A 目录名是无标记中文，B 库文件名可能被压制成 `大·醉·侠` / `大 醉 侠` 等。
 
     按长度降序匹配，优先吃掉最长的片名段，避免只替换掉第一个汉字。
+    v2.1.80：补「段间单个 ·/*」变体。双段剧名（如 `与君初相识·恰似故人归`）
+    在 work_core_title 里 · 被全删成 `与君初相识恰似故人归`，此前只有「每字插·」
+    和「无·」两种变体，段间一个 · 的写法匹配不上，兜底只翻第一段。
+    新变体按所有可能的「中文段边界」用单个 ·/* 重连，仅在中文字之间插入，
+    不碰数字/点号后缀。
     """
-    out = {core}
+    out: set[str] = {core}
     if core:
         out.add("·".join(core))
         out.add("*".join(core))
         out.add(" ".join(core))
         out.add(".".join(core))
+        # v2.1.80：段间单个 ·/* 变体——中文段之间插一个分隔符，覆盖
+        # `与君初相识·恰似故人归` / `九州·海上牧云记` 这类双段剧名。
+        # 只在「中文字之间」插，数字/点号后缀不拆；只取单切点（双段），
+        # 级数过多既无真机案例又会让变体数爆炸。
+        n = len(core)
+        if n >= 2:
+            for mark in ("·", "*"):
+                for i in range(1, n):
+                    if _CN.match(core[i - 1]) and _CN.match(core[i]):
+                        out.add(core[:i] + mark + core[i:])
     return sorted((v for v in out if v), key=len, reverse=True)
 
 

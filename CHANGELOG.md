@@ -6,6 +6,75 @@
 
 > 文档分工：`README.md` 只讲功能、部署与使用；逐版本的变更与修复细节统一写在这里，不写进 README。
 
+## v2.1.80 (2026-12-07)
+
+> 三件事：① 分享链接失效但分享管理仍显示有效（仙逆）；② 双段中文剧名只翻前半
+> （与君初相识·恰似故人归）；③ 手动推送遇到失效链接仍复用坏链。前两者做治本——
+> 加入**光鸭链接实际有效性检测**，失效作品重新定义为未分享、回轮巡池按规则重推
+> （不一次性群推），并修替换规则；第三件把手动推送的链接决策改成三态：失效重建、
+> 未失效复用、无链自动建。
+
+### 一、链接失效治本（用户口径 2026-12-07）
+- 事故：仙逆 `work:仙逆` 链接 `1973606512617029648` 于 2026-11-30 收到 `b_library_removed`
+  删除事件（share_ids 点名该链接），但 v2 的 4 条任务 `link_state` 仍全 active，分享管理显示有效，
+  追更还复用坏链。根因：删除事件只写旧表 `share_records`（仙逆在旧表无记录 → 空转），
+  从不写分享管理页读的 `sc_publish_tasks.link_state`。
+- 新增 `link_check.py`：用光鸭已取证接口 `/userres/v1/get_share_access_token`（转存在用）实测链接，
+  业务码 200/201/202/203/209 判失效，网络/鉴权/限流一律 unknown 不误杀。
+- 两阶段确认：`active → suspicious（第1次）→ inactive（第2次）`，中间有效则回 active；
+  用户口径「每天巡检 + 连续2次」。cron 每天 4:30，升级后 90 秒补跑一次；间隔可配
+  `link_check_interval_days`（默认1）。
+- `INVALID_LINK_STATES` 加入 `inactive`：dispatch 不再复用坏链；`_SlotIndex.link_ok` 判失效 →
+  `SLOT_INVALID → revive`，作品回轮巡池按规则节奏重新建链推送，不一次性群推。
+- 删除事件路径（merge_update_windows）按 payload 的 share_ids 精准把 v2 任务置 inactive，
+  不再只写旧表。`published` 状态保持不动（历史推送事实），只改 link_state。
+- 新增 tests/test_v2180_link_validity.py（16 项）：失效/提取码/网络/鉴权判定、两阶段确认、
+  有效回退、unknown 不动、按 share_ids 精准、到期间隔、回轮巡池 revive 对照，以及
+  「每日 20 条复活名额」判定、顺延不复活、25 条只放 20 条回池的批量对照。
+  反证：① 去掉 INVALID_LINK_STATES 的 inactive 后「门禁」「revive 回轮巡池」2 项变红；
+  ② 删掉 should_hold_suspicious 分批或让 apply_verdict 忽略 hold，各 3 项变红（25 条全放），
+  恢复后全绿。巡检只改状态不推送；失效作品由排期节奏逐部重推，不一次性群发。
+
+### 二、双段中文剧名整段替换
+- 事故：与君初相识·恰似故人归（tmdb-136973）英文名 `The Blue Whisper`（TMDB 官方名正确），
+  但 40 个文件只翻成 `The Blue Whisper·恰似故人归`——后半留中文。
+- 根因：`work_core_title` 把 `·` 全删得到 core=`与君初相识恰似故人归`，而 A 库文件名是
+  `与君初相识·恰似故人归`（段间一个·）；`_core_variants` 只有「每字插·」和「无·」变体，
+  没有「段间一个·」→ 兜底只取第一个中文连续段 → 只翻前半。
+- 修复：`_core_variants` 补「中文段之间插单个 ·/*」的双段变体（只在中文字间插，
+  不碰数字/后缀），整段替换；集数「第N集」等后缀中文照旧保留。
+- 新增 tests/test_v2180_middle_dot_rename.py（6 项）：双段 ·、段间 *、九州·海上牧云记、
+  后缀中文保留、每字·与单片名回归。反证旧代码 3 red（双段只翻前半），修复后 6/6 green。
+
+### 三、手动推送链接三态（用户口径 2026-12-07）
+- 口径：手动推送时，**失效链接自动重新建链接，未失效的复用，无链接自动建**。
+- 断链点：`register_force_tasks` 原来只看 `Resource.share_status == 'active'`；而
+  link_check 实测失效与 B 库删除事件只改 `sc_publish_tasks.link_state`、**从不回写
+  Resource** —— 于是失效链接仍被当成有效缓存带进 dispatch。dispatch 的目录级兜底
+  `_existing_share_on_dir` 同样只看 Resource，会把坏链再捡回来。
+- 修复：`_force_reusable_share_url()` 三态决策——先按作品维度取 v2 仍有效的链接
+  （未失效 → 复用），没有再退到 Resource 缓存；Resource 缓存若被 v2 标
+  inactive/cleaned/invalid 则不认 → 空链进 dispatch，building 分支真正新建；
+  本来无链接同样空链自动建。`suspicious`（第1次未确认）按未失效处理，防抖。
+- `_reusable_dir_share_url()`：目录级兜底链接被 v2 标失效时返回空，不再把坏链捡回。
+  只决定「带不带链接进 dispatch」，建链仍只在 dispatch 侧发生（真实网盘副作用）。
+- 新增 tests/test_v2180_force_link.py（9 项）：v2/Resource 有效链接复用、suspicious 复用、
+  三种失效态不复用、无链接空链、目录兜底滤失效、端到端 dispatch 重建。
+  反证：force 判据退回只看 Resource → 4 项红；目录兜底退回旧封装 → 端到端拿到旧坏链
+  而非新建链接；恢复后全绿。
+
+### 四、验证与部署
+- 相关存量回归：分享中心/手动推送/改名 81 passed；全量 2642 passed（v2.1.79 为 2611，+31）。
+- **推送节奏（用户口径）**：巡检只改链接状态、不建任务不推送；失效作品由 `_SlotIndex` 判 `SLOT_INVALID`
+  后走 `first_dedup_plan → revive`，当作「未推送过」回首推排期池，按分类时段 / 每小时上限 /
+  `INSTANT_ROUND_LIMIT=20` 逐部重推，**不会因为一次检测就全量群发**。
+- 升级 `IMAGE_TAG=v2.1.80` 重建容器，无需改配置/动数据。
+- 验证：升级 90 秒后链接巡检自动跑一次——仙逆链接实测失效→第1次 suspicious；次日起每天巡检，
+  第2次确认→inactive→分享管理显示「已失效」、作品回轮巡池等待规则重新分享推送。
+  双段剧名修复对新改名生效；存量 40 个文件如需回刷，点「按英文规范改名」（force）重跑。
+  手动推送验证：对已标 inactive 的作品点推送，任务应空链进 building、日志出现新建分享，
+  分享管理里换上新链接；对 active 作品点推送，链接不变、不新建；无链接作品自动建链。
+- 回滚 `IMAGE_TAG=v2.1.79`。
 ## v2.1.79 (2026-12-06)
 
 > 排查「镜像同步模块仍挂 3 个待改名（百炼成神 tmdb-213791 等）」。线上只读实测确认：这 3 个文件

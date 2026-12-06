@@ -161,7 +161,12 @@ PERMANENT_ERROR_MARKERS = (
 # ---------------------------------------------------------------------------
 INVALID_TASK_STATUS = "invalid"        # 无效推送：链接作废 / 建链失败 / 资源已移除
 # 视为「链接已作废」的状态：记录仍在，但那份分享已经不能用了。
-INVALID_LINK_STATES = frozenset({CLEANED_LINK_STATE, INVALID_TASK_STATUS})
+# v2.1.80：加入 inactive（光鸭实测失效 / B库删除事件确认失效）。此前只有
+# cleaned/invalid，suspicious/inactive 都不被认作失效 → 仙逆删库后 v2 任务仍 active、
+# 分享管理显示有效、追更还复用坏链。现在 inactive 纳入失效门禁：
+#   · dispatch 的 reuse_link 判它 → 不再复用坏链，走重建；
+#   · _SlotIndex 的 link_ok 判它 → 已推记录不再占名额 → SLOT_INVALID → revive 回轮巡池。
+INVALID_LINK_STATES = frozenset({CLEANED_LINK_STATE, INVALID_TASK_STATUS, "inactive"})
 
 # v2.1.47（用户口径）：「已作废不算任务条数」—— 作废的任务**不占任何额度**。
 #
@@ -1108,6 +1113,51 @@ def _existing_work_share_url(db: Session, work_key: str,
     return ""
 
 
+def _share_url_marked_invalid(db: Session, url: str) -> bool:
+    """该链接是否已被 v2 明确标失效（cleaned / invalid / inactive）。
+
+    `Resource.share_status` 只记录建链当时；link_check 实测失效与 B 库删除事件
+    只改 `sc_publish_tasks.link_state`，从不回写 Resource。所以「Resource 仍写
+    active」不等于链接还有效 —— 手动推送必须看 v2 的失效标记。
+    """
+    u = str(url or "").strip()
+    if not u:
+        return False
+    try:
+        return db.scalar(select(SCPublishTask.id).where(
+            SCPublishTask.share_url == u,
+            SCPublishTask.link_state.in_(INVALID_LINK_STATES),
+        ).limit(1)) is not None
+    except Exception:
+        return False
+
+
+def _reusable_dir_share_url(db: Session, dir_id) -> str:
+    """目录级兜底链接：被 v2 标失效的一律不复用，交回建链分支重新建。"""
+    url = _existing_share_on_dir(db, dir_id)
+    return "" if (url and _share_url_marked_invalid(db, url)) else url
+
+
+def _force_reusable_share_url(db: Session, resource: Resource, work_key: str) -> str:
+    """手动推送的链接决策（用户口径 2026-12-07）：
+
+      · 未失效 → 复用：先按作品维度取 v2 仍有效的一条，没有再退到 Resource 缓存；
+      · 已失效 → 返回空：dispatch 不走复用分支，自动重新建链接；
+      · 无链接 → 返回空：dispatch 自动建链接。
+
+    这里只决定「带不带链接进 dispatch」，绝不建链（建链有真实网盘副作用）。
+    """
+    url = _existing_work_share_url(db, work_key)
+    if url:
+        return url
+    cached = str(getattr(resource, "share_url", "") or "").strip()
+    if (not cached
+            or str(getattr(resource, "share_status", "") or "") != "active"
+            or _share_url_marked_invalid(db, cached)):
+        return ""
+    return cached
+
+
 def _primary_category(resource: Resource) -> tuple[str, str]:
     """资源的主分类键（`genre:<中文名>`）与媒体类型。
 
@@ -1613,6 +1663,18 @@ def merge_update_windows(db: Session, window_seconds: int = 0) -> dict[str, int]
         # 复用它不违反「v2 不读旧 ShareTask/ShareRecord」红线——ShareRecord 是分享链接
         # 生命周期表，不是旧推送任务表。异常吞掉不阻断窗口合并。
         if ev.type in ("removed", "deleted"):
+            # v2.1.80：删除事件是确定性失效信号，直接把该作品（payload 点名的 share_ids）
+            # 的已发布 v2 任务置 inactive——分享管理页不再显示有效，_SlotIndex 判
+            # SLOT_INVALID → revive 回轮巡池等待重新分享。此前只写旧表 share_records，
+            # 而仙逆这类作品旧表无记录 → 空转 → v2 任务仍 active（用户实测 bug）。
+            try:
+                from . import link_check as _lc
+                payload = _jload(getattr(ev, "payload_json", "") or "", {})
+                ids_raw = payload.get("share_ids") if isinstance(payload, dict) else None
+                share_ids = {str(x) for x in ids_raw if str(x)} if isinstance(ids_raw, (list, tuple)) else None
+                _lc.mark_v2_inactive_by_work_key(db, work_key, share_ids=share_ids)
+            except Exception:
+                pass
             try:
                 from . import share_link as _sl
                 r1 = _sl.mark_suspicious(db, work_key,
@@ -3962,10 +4024,11 @@ def register_force_tasks(db: Session, resource: Resource,
     push_list = _force_push_list(db, version_id)
     category = db.scalar(select(SCWorkCategory).where(SCWorkCategory.work_key == work_key))
     category_key = str(category.category_key if category else "") or "genre:unknown"
-    # 已有有效分享链接就复用，不重建：建链接有真实副作用（网盘里会多一条分享记录）。
-    cached_url = str(getattr(resource, "share_url", "") or "")
-    cached_ok = bool(cached_url
-                     and str(getattr(resource, "share_status", "") or "") == "active")
+    # v2.1.80（用户口径 2026-12-07）：手动推送三种情况各走各路——
+    # 失效链接自动重建、未失效复用、无链接自动建。本函数只决定带不带链接进
+    # dispatch；真正建链在 dispatch 的 building 分支（有真实网盘副作用）。
+    cached_url = _force_reusable_share_url(db, resource, work_key)
+    cached_ok = bool(cached_url)
     created: list[SCPublishTask] = []
     for channel_id in channel_ids:
         channel = db.get(Channel, int(channel_id))
@@ -5149,7 +5212,9 @@ async def dispatch_ready_tasks(db: Session, limit: int = 20) -> dict[str, int]:
                 # 同目录有没有现成链接**——有就复用，不再重复建。
                 target_dir, share_title = _share_target(
                     db, str(task.work_key or ""), metadata, rep, _rep_resolver, lv)
-                reuse_url = _existing_share_on_dir(db, target_dir)
+                # v2.1.80：Resource 仍写 active 但 v2 已标失效的链接不能兜底复用，
+                # 否则手动推送/失效重建会又把坏链捡回来。空串 → 下面真正新建。
+                reuse_url = _reusable_dir_share_url(db, target_dir)
                 if reuse_url:
                     share_id, share_url = "", reuse_url
                     stats["linked"] += 1

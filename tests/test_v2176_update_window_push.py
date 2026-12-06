@@ -243,5 +243,5 @@ def test_window_push_before_plan_no_double_push():
 def test_version_lock_v2176():
     """⑨ 版本锁。"""
     main = (ROOT / "backend/app/main.py").read_text(encoding="utf-8")
-    assert 'version="2.1.79"' in main
-    assert '"version": "2.1.79"' in main
+    assert 'version="2.1.80"' in main
+    assert '"version": "2.1.80"' in main

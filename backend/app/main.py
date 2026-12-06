@@ -26,7 +26,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
 from . import (admin_session, ai_assist, async_scan_state, bot_listener,
-               contribution_restore, guangya_auth, guangya_sms, log_retention,
+               contribution_restore, guangya_auth, guangya_sms, link_check, log_retention,
                mem_trim, mirror, mirror_batch, runtime_config, share_center_v2,
                tg_stats, tg_stats_api, tg_stats_service, tgto, tmdb)
 from .config import VALID_DURATIONS, settings
@@ -275,6 +275,18 @@ PIPELINE_WAIT_SECONDS = 3600.0
 # 入库 → 识别 → 推送。要恢复 v2.1.0 的整轮口径，把下面开关改回 True 即可。
 RENAME_GATE_BLOCK_WHOLE_ROUND = False
 
+# v2.1.80：分享链接实际有效性巡检（每天 cron，非高频 tick）
+# 单轮尽量覆盖全部已发布链接（真机 1400+ 条），每条之间 sleep 限流：
+# 1422 × 0.3s ≈ 7 分钟，一天一次可接受；async sleep 让出事件循环，
+# 不阻塞 5 秒的分享中心 job。间隔天数可配 link_check_interval_days（默认 1）。
+LINK_CHECK_BATCH = 1500
+LINK_CHECK_IDLE_SECONDS = 0.3
+# 单轮最多让多少条从 suspicious 升到 inactive（复活进轮巡池）。
+# 与 INSTANT_ROUND_LIMIT=20 对齐：即使全库失效，也每天分批放作品回池，
+# 不会一次检测就把几百部同时标失效、瞬间挤满重推队列（用户口径：
+# 「视为未推送过，但不要一次性全量推送」）。超出的保持 suspicious 顺延。
+LINK_CHECK_DAILY_INACTIVE_CAP = 20
+
 
 # 阶段四 B-11：审计日志脱敏。异常 str(exc) 可能带 token / 签名 URL 片段，
 # 原样落 audit_logs 会长期留存敏感信息。只替换明确的敏感 kv，不破坏诊断上下文。
@@ -491,6 +503,62 @@ async def _job_contribution_restore():
             except Exception:
                 db.rollback()
                 logger.warning("[contribution-restore] 后台转存异常", exc_info=True)
+
+
+async def _job_link_validity_check():
+    """v2.1.80：每天巡检已发布分享链接的实际有效性（光鸭接口实测）。
+
+    - 只查到期任务（active 从 published_at、suspicious 从上次确认起算，间隔可配，默认1天）；
+    - 用 GuangYaWebFiles.share_access_token 实测：业务码 200/201/202/203/209 判失效，
+      网络/鉴权/限流异常判 unknown、绝不误杀；
+    - 两阶段：active→suspicious（第1次）→inactive（第2次，纳入 INVALID_LINK_STATES →
+      作品 revive 回轮巡池，按规则节奏重新分享，不群推）；中间有效则回 active；
+    - 每次检测之间 sleep 限流，单轮上限防全库一次跑爆。
+    """
+    with SessionLocal() as db:
+        try:
+            if not share_center_v2.is_enabled(db):
+                return
+            now = utcnow()
+            tasks = link_check.due_tasks(db, now=now, limit=LINK_CHECK_BATCH)
+            if not tasks:
+                return
+            api = GuangYaWebFiles(db)
+            stats = {"checked": 0, "valid": 0, "invalid": 0,
+                     "unknown": 0, "suspicious": 0, "inactive": 0, "deferred": 0}
+            revived_today = 0
+            for task in tasks:
+                verdict = await link_check.check_share_valid(api, task.share_url)
+                stats[verdict] = stats.get(verdict, 0) + 1
+                if verdict == "unknown":
+                    continue
+                # 每日复活名额用尽后，第2次失效也只停在 suspicious 顺延，
+                # 不一次性把大批作品放回推送池（用户口径：分批、不群发）。
+                hold = link_check.should_hold_suspicious(
+                    verdict, getattr(task, "link_state", ""),
+                    revived_today, LINK_CHECK_DAILY_INACTIVE_CAP)
+                out = link_check.apply_verdict(db, task, verdict, now=now,
+                                               hold_suspicious=hold)
+                if out.get("changed"):
+                    stats[out["state"]] = stats.get(out["state"], 0) + 1
+                    if out.get("revived"):
+                        revived_today += 1
+                    add_audit(db, "share_link_check", target_type="share_task",
+                              target_id=str(task.id),
+                              detail=json_dumps({"verdict": verdict,
+                                                 "state": out["state"],
+                                                 "work_key": str(task.work_key or "")}))
+                elif hold:
+                    stats["deferred"] += 1
+                db.commit()
+                stats["checked"] += 1
+                await asyncio.sleep(LINK_CHECK_IDLE_SECONDS)
+            if stats["inactive"] or stats["suspicious"]:
+                logger.info("[link-check] 巡检完成：%s", stats)
+        except Exception:
+            db.rollback()
+            # 未登录光鸭是常态（用户可能没配凭证），降级静默，不刷屏
+            logger.debug("[link-check] 巡检跳过/异常", exc_info=True)
 
 
 def untranslated_reason(lock_info: dict, tmdb_ok: bool, ai_ok: bool) -> str:
@@ -1271,8 +1339,11 @@ async def lifespan(app: FastAPI):
                       CronTrigger.from_crontab("30 3 * * 1", timezone="Asia/Shanghai"),
                       id="sc_ai_weekly", replace_existing=True,
                       max_instances=1, coalesce=True)
-    # v2.1.8 #241：阅读量定时采集。固定 tick 唤醒，实际是否采集由
-    # due_for_collect() 按管理页配置的间隔判断（间隔改了下一轮就生效）。
+    # v2.1.80：分享链接实际有效性巡检，每天 4:30 一次（光鸭接口实测 + 两阶段确认）。
+    scheduler.add_job(_job_link_validity_check,
+                      CronTrigger.from_crontab("30 4 * * *", timezone="Asia/Shanghai"),
+                      id="link_validity_check", replace_existing=True,
+                      max_instances=1, coalesce=True, misfire_grace_time=3600)
     scheduler.add_job(_job_tg_stats_collect, "interval",
                       seconds=_TG_STATS_TICK_SECONDS, id="tg_stats_collect",
                       replace_existing=True, max_instances=1, coalesce=True)
@@ -1282,6 +1353,14 @@ async def lifespan(app: FastAPI):
                       id="source_map_backfill", replace_existing=True,
                       max_instances=1, coalesce=True)
     scheduler.start()
+    # v2.1.80：升级后立即跑一次链接巡检（延迟 90 秒，避开启动期镜像/回填抢资源），
+    # 让存量已失效链接当天就进入两阶段确认；之后交给每天 4:30 的 cron。
+    try:
+        scheduler.add_job(_job_link_validity_check, "date",
+                          run_date=utcnow() + timedelta(seconds=90),
+                          id="link_validity_boot", replace_existing=True)
+    except Exception as exc:
+        logger.debug("[link-check] 启动补检注册失败（不影响日常 cron）：%s", exc)
     # 启动即回填老库存量（放线程池，不阻塞事件循环启动）。
     try:
         await asyncio.to_thread(_backfill_source_titles_in_thread)
@@ -1313,7 +1392,7 @@ async def lifespan(app: FastAPI):
         logger.warning("[bot] 退出时轮询状态落库失败（不影响停止）：%s", exc)
 
 
-app = FastAPI(title="Ya-TG", version="2.1.79", lifespan=lifespan)
+app = FastAPI(title="Ya-TG", version="2.1.80", lifespan=lifespan)
 ADMIN = [Depends(check_admin)]
 # 分享中心 v2：所有端点走后台会话鉴权；前端只做管理入口。
 app.include_router(share_center_v2.router, prefix="/api/sc", dependencies=ADMIN)
@@ -1324,7 +1403,7 @@ app.include_router(tg_stats_api.router, prefix="/api/sc", dependencies=ADMIN)
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "timezone": "Asia/Shanghai", "version": "2.1.79", "app": "Ya-TG"}
+    return {"ok": True, "timezone": "Asia/Shanghai", "version": "2.1.80", "app": "Ya-TG"}
 
 
 @app.exception_handler(PoolTimeoutError)
