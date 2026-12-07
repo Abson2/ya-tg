@@ -2593,6 +2593,63 @@ def _category_backlog(db: Session, live_keys: set[str]) -> dict[str, int]:
     return {str(k): int(n or 0) for k, n in rows if k}
 
 
+def _category_actionable_backlog(db: Session, live_keys: set[str], *,
+                                 slots: "_SlotIndex | None" = None,
+                                 channels: list | None = None,
+                                 per_category: int = 400) -> dict[str, int]:
+    """每个分类**真能首推**的部数（v2.1.82 起作为均匀方案的唯一权重）。
+
+    为什么不能再用 `_category_backlog`：那是「在库总数」，已推成功且链接仍有效的
+    作品也照样算在内。真机（2026-12-07 14:51，v2.1.81 升级后）：
+      · 动作 62 / 冒险 7 / 奇幻 3 / 真人秀 5 —— 库存都有，但**可首推全是 0**，
+        却按库存拿到了本小时全部配额；
+      · 动画 2 / 科幻奇幻 13 / 战争政治 10 —— 真能推，配额却是 0，
+        `_even_allows` 把整个小时挡死，`sc_publish_tasks` 连续为 0。
+    方案按「推得出去的部数」分配，额度才会流向真能出货的分类。
+
+    判据与 `plan_engine` 同源：最新快照 + 在库 + `first_dedup_plan` 四态（≠ skip）。
+    单位是**部**（一部作品任一渠道可推即计 1），与 `room_works` 一致。
+    """
+    if not live_keys:
+        return {}
+    chans = [c for c in (channels or []) if getattr(c, "enabled", True)]
+    if not chans:
+        chans = list(db.scalars(select(Channel).where(Channel.enabled.is_(True))).all())
+    if not chans:
+        return {}
+    idx = slots if slots is not None else _SlotIndex(db, live_keys=live_keys)
+    latest_ids = select(func.max(SCLibraryVersion.id)).group_by(SCLibraryVersion.work_key)
+    rows = db.execute(
+        select(SCWorkCategory.category_key, SCLibraryVersion.work_key)
+        .join(SCLibraryVersion, SCLibraryVersion.work_key == SCWorkCategory.work_key)
+        .where(SCLibraryVersion.id.in_(latest_ids))
+        .where(SCLibraryVersion.work_key.in_(live_keys))
+        .order_by(SCLibraryVersion.id)
+    ).all()
+    buckets: dict[str, list[str]] = {}
+    for key, work_key in rows:
+        k = str(key or "")
+        w = str(work_key or "")
+        if not k or not w:
+            continue
+        bucket = buckets.setdefault(k, [])
+        if len(bucket) < per_category:
+            bucket.append(w)
+    out: dict[str, int] = {}
+    for k, works in buckets.items():
+        n = 0
+        for w in works:
+            for ch in chans:
+                action, _reuse = first_dedup_plan(
+                    db, work_key=w, chat_id=str(ch.chat_id or ""),
+                    dedup=f"{w}:{ch.id}:first"[:255], index=idx)
+                if action != "skip":
+                    n += 1
+                    break
+        out[k] = n
+    return out
+
+
 def _schedule_open_hours(row: "SCCategorySchedule | None",
                          quiet: tuple[int, int] | None,
                          win: tuple[int, int] | None) -> list[int]:
@@ -2916,10 +2973,16 @@ def build_even_plan(db: Session) -> dict[str, Any]:
 
     live_keys = _live_work_keys(db)
     backlog = _category_backlog(db, live_keys)
-    if not live_keys or not any(int(v or 0) > 0 for v in backlog.values()):
+    # v2.1.82：方案权重与「今天真能推多少」全部改用**可首推部数**。在库总数里混着
+    # 已推成功、链接仍有效的作品，按它分配会把额度押在没货的分类上（真机
+    # 2026-12-07 14:51：动作/冒险/奇幻/真人秀拿满配额但可推全 0，动画/科幻奇幻/
+    # 战争政治有 25 部却配额 0，排期连续为 0）。`backlog` 只留作快照展示。
+    actionable = _category_actionable_backlog(db, live_keys)
+    if not live_keys or not any(int(v or 0) > 0 for v in actionable.values()):
         return {"ok": False,
-                "reason": ("资源库里当前没有在库作品，没有可分配的名额——"
-                           "先同步资源库，再来点一键调度。")}
+                "reason": ("资源库里当前没有可首推的作品：要么没有在库作品，要么"
+                           "都已经推送过、分享链接仍然有效。先同步资源库，或者等"
+                           "链接失效复查把它们放回轮巡池，再来点一键调度。")}
     quiet = _quiet_window(cycle)
     win = None
     try:
@@ -2933,7 +2996,9 @@ def build_even_plan(db: Session) -> dict[str, Any]:
     # v2.1.54（用户口径）：一键 AI 调度**连分类时段一起调**，把没有排期的空白时段填上。
     # 此前这一步只分配「每小时几部」，分类时段一行不动 → 空档依然空着，
     # 只能靠 v2.1.53 的运行时补位打补丁。现在从配置层根治。
-    retimed = _retime_schedules_by_stock(db, version, quiet, win, backlog)
+    # v2.1.82：时段重排同样按「可首推」而不是「在库总数」——否则会把时段继续
+    # 绑给已经推完的分类，方案换对了配额，时段又把它锁死。
+    retimed = _retime_schedules_by_stock(db, version, quiet, win, actionable)
     sched_map = {s.category_key: s for s in db.scalars(
         select(SCCategorySchedule).where(
             SCCategorySchedule.plan_version_id == version.id)).all()}
@@ -2967,10 +3032,10 @@ def build_even_plan(db: Session) -> dict[str, Any]:
     skipped: list[dict[str, str]] = []
     for c in cats:
         key = c.category_key
-        stock = int(backlog.get(key) or 0)
+        stock = int(actionable.get(key) or 0)
         if stock <= 0:
             skipped.append({"name": _category_display_name(key),
-                            "reason": "当前没有在库待排作品"})
+                            "reason": "当前没有可首推作品（都已推过或链接仍有效）"})
             continue
         if cycle_day_max:
             left_tasks = max(0, cycle_day_max - int(today_counts.get(key, 0)))
@@ -2986,8 +3051,8 @@ def build_even_plan(db: Session) -> dict[str, Any]:
         no_stock = len(skipped) - at_cap
         return {"ok": False,
                 "reason": (f"今天所有分类都排不出作品了：{at_cap} 个已到当日上限、"
-                           f"{no_stock} 个当前没有在库作品。把「单分类每日上限」调大，"
-                           "或者明天再点一次。"),
+                           f"{no_stock} 个当前没有可首推作品（都已推过或链接仍有效）。"
+                           "把「单分类每日上限」调大，或者明天再点一次。"),
                 "skipped": skipped}
 
     # 全局每日总上限（条）也折成部数：已经用满就没必要再生成方案（调度侧
@@ -3060,6 +3125,9 @@ def build_even_plan(db: Session) -> dict[str, Any]:
         # 页面据此对比当前库存，判断方案是不是已经跟不上入库进度
         # （用户原话：「我们的排期是排期完成后又入库的」）。
         "backlog_snapshot": {k: int(v) for k, v in backlog.items() if int(v) > 0},
+        # v2.1.82：生成这一刻**真能首推**的部数。配额就是按它分配的，页面用它
+        # 解释「为什么这个分类分到这么多」；与 backlog_snapshot 的差额就是已推量。
+        "actionable_snapshot": {k: int(v) for k, v in actionable.items() if int(v) > 0},
         # v2.1.49：今天每个分类**真能推**的部数（在库待排量 与 当日剩余额度取小）。
         # 页面用它解释「为什么这个分类只分到这么多」，不参与调度。
         "room_works": {k: int(v) for k, v in room_works.items() if int(v) > 0},
@@ -3089,6 +3157,9 @@ def build_even_plan(db: Session) -> dict[str, Any]:
         detail.append({
             "name": row["name"],
             "backlog": int(backlog.get(key) or 0),
+            # v2.1.82：真正参与分配的量（可首推）。页面按这个解释配额来源，
+            # 避免「在库 62 部却只分到 0 部」看起来像 bug。
+            "actionable": int(actionable.get(key) or 0),
             "hours": int(row["hours"]),
             "per_hour": round(row["works"] / row["hours"], 2) if row["hours"] else 0,
             "works": int(row["works"]),
@@ -3513,6 +3584,88 @@ def _advance_category_rotation(db: Session, version, cfg: dict[str, Any],
             latest.pop(EVEN_PLAN_KEY, None)
             version.config_json = _jdump(latest)
             db.commit()
+    return True
+
+
+def _category_has_actionable(db: Session, key: str, *, slots: "_SlotIndex",
+                             channels: list, live_keys: set[str],
+                             limit: int = 200) -> bool:
+    """该分类当前是否至少有一部能首推的作品（只读，供方案脱节判定）。"""
+    if not live_keys or not key:
+        return False
+    latest_ids = select(func.max(SCLibraryVersion.id)).group_by(SCLibraryVersion.work_key)
+    q = (select(SCLibraryVersion)
+         .join(SCWorkCategory, SCWorkCategory.work_key == SCLibraryVersion.work_key)
+         .where(SCWorkCategory.category_key == key)
+         .where(SCLibraryVersion.id.in_(latest_ids))
+         .where(SCLibraryVersion.work_key.in_(live_keys))
+         .order_by(SCLibraryVersion.id)
+         .limit(max(1, int(limit))))
+    for lv in db.scalars(q).all():
+        wk = str(lv.work_key or "")
+        for ch in channels:
+            action, _reuse = first_dedup_plan(
+                db, work_key=wk, chat_id=str(ch.chat_id or ""),
+                dedup=f"{wk}:{ch.id}:first"[:255], index=slots)
+            if action != "skip":
+                return True
+    return False
+
+
+def _even_quota_stale_for_hour(db: Session, even_quota: dict[str, int], *,
+                               slots: "_SlotIndex", channels: list,
+                               live_keys: set[str], per_category: int = 200) -> bool:
+    """本小时配额是否已和库存脱节：配额里出现的分类，一个都推不出作品。
+
+    只在整轮 0 产出时调用（5 秒最多一次），所以不做缓存。配额里通常只有 3–5 个
+    分类，每个最多扫 `per_category` 部，代价可控。
+
+    注意判据是「配额内全都没货」，不是「配额内某类没货」—— 后者是正常的均匀
+    分配（没货的分类本来就不该占额度），前者才是方案本身过期。
+    """
+    keys = [str(k) for k, n in (even_quota or {}).items() if int(n or 0) > 0]
+    if not keys:
+        return False
+    for key in keys:
+        if _category_has_actionable(db, key, slots=slots, channels=channels,
+                                    live_keys=live_keys, limit=per_category):
+            return False
+    return True
+
+
+# 方案自动重算的最小间隔（秒）。限频是为了防止「方案已按可首推量算对、但当前小时
+# 确实没货」时每 5 秒重写一次配置。
+EVEN_PLAN_REBUILD_INTERVAL = 600
+
+
+def _rebuild_even_plan_throttled(db: Session, version, cfg: dict[str, Any]) -> bool:
+    """方案与库存脱节时重算一次（10 分钟最多一次）。
+
+    v2.1.82：`build_even_plan` 已改为按「可首推部数」分配，重算后额度会落到真能
+    出货的分类。真机场景（2026-12-07）：旧方案把整小时额度给了动作/冒险/奇幻/
+    真人秀，这四类可推全为 0；重算后额度转到动画/科幻奇幻/战争政治，下一轮
+    （5 秒后）即恢复出货，不需要人工再点一键调度。
+    """
+    plan = cfg.get(EVEN_PLAN_KEY) if isinstance(cfg, dict) else None
+    last_raw = str((plan or {}).get("auto_rebuilt_at") or "") if isinstance(plan, dict) else ""
+    now_sh = datetime.now(shanghai_tz())
+    if last_raw:
+        try:
+            last = datetime.strptime(last_raw, "%Y-%m-%d %H:%M:%S").replace(
+                tzinfo=shanghai_tz())
+            if (now_sh - last).total_seconds() < EVEN_PLAN_REBUILD_INTERVAL:
+                return False
+        except ValueError:
+            pass
+    if not build_even_plan(db).get("ok"):
+        return False
+    fresh = _jload(version.config_json, {})
+    fresh_plan = fresh.get(EVEN_PLAN_KEY)
+    if isinstance(fresh_plan, dict):
+        fresh_plan["auto_rebuilt_at"] = now_sh.strftime("%Y-%m-%d %H:%M:%S")
+        fresh[EVEN_PLAN_KEY] = fresh_plan
+        version.config_json = _jdump(fresh)
+        db.commit()
     return True
 
 
@@ -3999,13 +4152,24 @@ def plan_engine(db: Session) -> dict[str, int]:
     # v2.1.81：本轮 0 产出且窗口外真有可排作品 → 把窗口起点移到那个分类。
     # 只改轮转起点，不动 category_limit、不动用户配置的时段/额度；下一轮（5 秒后）
     # 就会从新窗口出货。forecast 读同一个起点，预测不会与实跑长期对不上。
-    if task_count == 0 and dropped_categories:
-        target_key = _first_actionable_dropped_category(
-            db, version, all_cats=all_categories, dropped=dropped_categories,
-            slots=slots, live_keys=live_keys, channels=channels,
-            work_limit=work_limit)
-        if target_key:
-            _advance_category_rotation(db, version, cfg, all_categories, target_key)
+    if task_count == 0:
+        moved = False
+        if dropped_categories:
+            target_key = _first_actionable_dropped_category(
+                db, version, all_cats=all_categories, dropped=dropped_categories,
+                slots=slots, live_keys=live_keys, channels=channels,
+                work_limit=work_limit)
+            if target_key:
+                moved = _advance_category_rotation(
+                    db, version, cfg, all_categories, target_key)
+        # v2.1.82：窗口内也没出货，而本小时配额全落在「已经推完」的分类上 →
+        # 方案已过期，按可首推量重算（10 分钟最多一次）。这是 2026-12-07 排期
+        # 连续为 0 的直接原因：额度给了动作/冒险/奇幻/真人秀（可推全 0），
+        # 有货的动画/科幻奇幻/战争政治配额是 0，`_even_allows` 把整小时挡死。
+        if not moved and even_quota:
+            if _even_quota_stale_for_hour(db, even_quota, slots=slots,
+                                          channels=channels, live_keys=live_keys):
+                _rebuild_even_plan_throttled(db, version, cfg)
     db.commit()
     return {"lists": 1, "items": item_count, "tasks": task_count}
 

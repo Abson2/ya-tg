@@ -164,7 +164,9 @@ def test_bogus_genre_key_is_reported_not_silently_dropped():
 
     assert out["ok"] is True, out
     reasons = {s["reason"] for s in out["skipped"]}
-    assert "当前没有在库待排作品" in reasons, out["skipped"]
+    # v2.1.82：文案从「没有在库待排作品」改为「没有可首推作品」——库存口径
+    # 改成可首推量后，已推完的分类也会进这里，原文案会误报成「库里没货」。
+    assert any("当前没有可首推作品" in r for r in reasons), out["skipped"]
     assert "genre:" not in blob, "回显里露出了后端分类键"
     assert "category_key" not in blob
     # 名称走 `_category_display_name`：不在 TMDB 字典里的键显示为「未分类」，
@@ -285,12 +287,12 @@ def test_static_allocation_path_is_gone():
 def test_version_is_current_everywhere():
     """版本六处 + 版本锁：发版前必须全部对齐（本用例就是那把锁）。"""
     main_src = (ROOT / "backend/app/main.py").read_text(encoding="utf-8")
-    assert 'version="2.1.81"' in main_src
-    assert '"version": "2.1.81"' in main_src
-    assert "v2.1.81 · Asia/Shanghai" in APP_VUE
+    assert 'version="2.1.82"' in main_src
+    assert '"version": "2.1.82"' in main_src
+    assert "v2.1.82 · Asia/Shanghai" in APP_VUE
     pkg = json.loads((ROOT / "frontend/package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.1.81"
+    assert pkg["version"] == "2.1.82"
     lock = json.loads((ROOT / "frontend/package-lock.json").read_text(encoding="utf-8"))
-    assert lock["version"] == "2.1.81"
-    assert lock["packages"][""]["version"] == "2.1.81"
-    assert "当前版本：v2.1.81" in (ROOT / "README.md").read_text(encoding="utf-8")
+    assert lock["version"] == "2.1.82"
+    assert lock["packages"][""]["version"] == "2.1.82"
+    assert "当前版本：v2.1.82" in (ROOT / "README.md").read_text(encoding="utf-8")
