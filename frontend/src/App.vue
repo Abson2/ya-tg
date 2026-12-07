@@ -802,6 +802,17 @@ function openStartgroup() {
 const interactionStatus = ref({}), contributions = ref([]), mediaRequests = ref([])
 // v2.1.32：用户留言板（b 板块第三张卡）
 const feedbacks = ref([])
+// v2.1.83：求片 / 投稿 / 留言三张表的勾选与批量清理
+const wantTableRef = ref(null), contribTableRef = ref(null), feedbackTableRef = ref(null)
+const selectedWants = ref([]), selectedContributions = ref([]), selectedFeedbacks = ref([])
+function clearInteractionSelections() {
+  wantTableRef.value?.clearSelection?.()
+  contribTableRef.value?.clearSelection?.()
+  feedbackTableRef.value?.clearSelection?.()
+  selectedWants.value = []
+  selectedContributions.value = []
+  selectedFeedbacks.value = []
+}
 const interactionSaving = ref(false), tgtoTesting = ref(false), wantTitle = ref('')
 // v0.9.8 #194：推送效果报表（只展示后端真实可得指标）
 const pushStats = ref({ series: [], totals: {}, unavailable: [], available: [], period: 'day', days: 30 })
@@ -2481,6 +2492,44 @@ async function deleteFeedback(row) {
   try { await api(`/feedback/${row.id}`, { method: 'DELETE' }); ElMessage.success('已删除'); await load() }
   catch (e) { ElMessage.error(e.message) }
 }
+
+// ---------- v2.1.83：勾选批量清理（求片 / 投稿 / 留言） ----------
+async function batchCleanWants() {
+  const rows = selectedWants.value || []
+  if (!rows.length) return
+  const ok = await confirmBox(`确认清理选中的 ${rows.length} 条求片？只清除本项目的记录，不改动 TgtoDrive 白名单；需要联动移除规则请用单条「删除」。`)
+  if (!ok) return
+  try {
+    const d = await api('/media-requests/batch-clean', { method: 'POST', body: JSON.stringify({ ids: rows.map(r => r.id) }) })
+    ElMessage.success(`已清理 ${d.cleaned || 0} 条求片（白名单未改动）`)
+    clearInteractionSelections()
+    await load()
+  } catch (e) { ElMessage.error(e.message) }
+}
+async function batchCleanContributions() {
+  const rows = selectedContributions.value || []
+  if (!rows.length) return
+  const ok = await confirmBox(`确认清理选中的 ${rows.length} 条投稿？只清除本项目的登记记录（保留转存记录），不改动 TgtoDrive；需要联动请用单条「删除」。`)
+  if (!ok) return
+  try {
+    const d = await api('/contributions/batch-clean', { method: 'POST', body: JSON.stringify({ ids: rows.map(r => r.id) }) })
+    ElMessage.success(`已清理 ${d.cleaned || 0} 条投稿`)
+    clearInteractionSelections()
+    await load()
+  } catch (e) { ElMessage.error(e.message) }
+}
+async function batchCleanFeedbacks() {
+  const rows = selectedFeedbacks.value || []
+  if (!rows.length) return
+  const ok = await confirmBox(`确认清理选中的 ${rows.length} 条留言？只清除本项目记录，不影响用户和其它留言。`)
+  if (!ok) return
+  try {
+    const d = await api('/feedback/batch-clean', { method: 'POST', body: JSON.stringify({ ids: rows.map(r => r.id) }) })
+    ElMessage.success(`已清理 ${d.cleaned || 0} 条留言`)
+    clearInteractionSelections()
+    await load()
+  } catch (e) { ElMessage.error(e.message) }
+}
 async function addWant() {
   const t = String(wantTitle.value || '').trim()
   if (!t) { ElMessage.warning('请填写影视名称'); return }
@@ -3957,7 +4006,7 @@ onUnmounted(() => { clearInterval(clockTimer); clearInterval(webqrTimer); clearT
       <div class="sidebar-foot">
         <div class="foot-status"><span class="dot" :class="overview.auth === 'ok' ? 'on' : 'off'"></span>{{ overview.auth === 'ok' ? '光鸭已授权' : '光鸭未授权' }}</div>
         <div class="foot-version">
-          <span>v2.1.82 · Asia/Shanghai</span>
+          <span>v2.1.83 · Asia/Shanghai</span>
           <a class="foot-gh" href="https://github.com/Abson2/ya-tg" target="_blank" rel="noopener noreferrer" title="在 GitHub 查看 Ya-TG 开源项目">GitHub</a>
         </div>
       </div>
@@ -4826,11 +4875,16 @@ onUnmounted(() => { clearInterval(clockTimer); clearInterval(webqrTimer); clearT
           <!-- v2.1.32：两张表并列扩成三张（.three-col 已存在，≤1100px 统一降单列） -->
           <div class="three-col" style="margin-bottom:18px">
             <div class="panel">
-              <div class="panel-head"><h3>用户求片（我想看）</h3></div>
+              <div class="panel-head"><h3>用户求片（我想看）</h3>
+                <el-button size="small" type="warning" plain style="margin-left:auto" :disabled="!selectedWants.length" @click="batchCleanWants">批量清理{{ selectedWants.length ? `(${selectedWants.length})` : '' }}</el-button>
+              </div>
               <div class="inline-form"><el-input v-model="wantTitle" placeholder="影视名称" style="width:220px"/><el-button type="primary" @click="addWant">加入监控</el-button></div>
-              <div class="table-scroll"><el-table :data="mediaRequests" size="small">
+              <div class="table-scroll"><el-table ref="wantTableRef" :data="mediaRequests" size="small" row-key="id" @selection-change="v => selectedWants = v">
+                <el-table-column type="selection" width="38"/>
                 <el-table-column label="影视名称（TMDB 候选）" min-width="180"><template #default="s">
-                  {{ s.row.title }}<span v-if="s.row.year" class="muted"> · {{ s.row.year }}</span>
+                  <el-tooltip :content="(s.row.title || '') + (s.row.year ? ' · ' + s.row.year : '')" placement="top" :show-after="300">
+                    <div class="single-line-ellipsis">{{ s.row.title }}<span v-if="s.row.year" class="muted"> · {{ s.row.year }}</span></div>
+                  </el-tooltip>
                   <el-tag v-if="s.row.tmdb_id" size="small" type="info" effect="plain">#{{ s.row.tmdb_id }}</el-tag>
                   <el-tag v-if="s.row.submit_count > 1" size="small" type="warning" effect="plain" :title="'累计 ' + s.row.submit_count + ' 次求片，已合并为一条'">×{{ s.row.submit_count }}</el-tag>
                 </template></el-table-column>
@@ -4846,11 +4900,18 @@ onUnmounted(() => { clearInterval(clockTimer); clearInterval(webqrTimer); clearT
               <p class="hint">TgtoDrive 同步失败原因只在后台备注可见，不会发给用户；审核状态与关键词同步状态互不影响。</p>
             </div>
             <div class="panel">
-              <div class="panel-head"><h3>用户投稿</h3></div>
-              <div class="table-scroll"><el-table :data="contributions" size="small">
+              <div class="panel-head"><h3>用户投稿</h3>
+                <el-button size="small" type="warning" plain style="margin-left:auto" :disabled="!selectedContributions.length" @click="batchCleanContributions">批量清理{{ selectedContributions.length ? `(${selectedContributions.length})` : '' }}</el-button>
+              </div>
+              <div class="table-scroll"><el-table ref="contribTableRef" :data="contributions" size="small" row-key="id" @selection-change="v => selectedContributions = v">
+                <el-table-column type="selection" width="38"/>
                 <el-table-column label="标题（点击剧名打开资源）" min-width="180"><template #default="s">
-                  <a v-if="safeHttpUrl(s.row.share_url)" :href="safeHttpUrl(s.row.share_url)" target="_blank" rel="noopener noreferrer" class="title-link" :title="s.row.share_url">{{ s.row.title || '未命名投稿' }}</a>
-                  <span v-else>{{ s.row.title || '未命名投稿' }}</span><span v-if="s.row.year" class="muted"> · {{ s.row.year }}</span>
+                  <el-tooltip :content="(s.row.title || '') + (s.row.year ? ' · ' + s.row.year : '')" placement="top" :show-after="300">
+                    <div class="single-line-ellipsis">
+                      <a v-if="safeHttpUrl(s.row.share_url)" :href="safeHttpUrl(s.row.share_url)" target="_blank" rel="noopener noreferrer" class="title-link" :title="s.row.share_url">{{ s.row.title || '未命名投稿' }}</a>
+                      <span v-else>{{ s.row.title || '未命名投稿' }}</span><span v-if="s.row.year" class="muted"> · {{ s.row.year }}</span>
+                    </div>
+                  </el-tooltip>
                   <el-tag v-if="s.row.tmdb_id" size="small" type="info" effect="plain">#{{ s.row.tmdb_id }}</el-tag>
                   <el-tag v-if="s.row.submit_count > 1" size="small" type="warning" effect="plain" :title="'累计 ' + s.row.submit_count + ' 次投稿，已合并为一条'">×{{ s.row.submit_count }}</el-tag>
                 </template></el-table-column>
@@ -4882,11 +4943,17 @@ onUnmounted(() => { clearInterval(clockTimer); clearInterval(webqrTimer); clearT
               <div class="panel-head"><h3>用户留言板</h3>
                 <el-tag v-if="interactionStatus.feedback_pending" size="small" type="warning" effect="plain" style="margin-left:auto">{{ interactionStatus.feedback_pending }} 条待回复</el-tag>
                 <span v-else class="muted" style="margin-left:auto">暂无待回复</span>
+                <el-button size="small" type="warning" plain style="margin-left:8px" :disabled="!selectedFeedbacks.length" @click="batchCleanFeedbacks">批量清理{{ selectedFeedbacks.length ? `(${selectedFeedbacks.length})` : '' }}</el-button>
               </div>
-              <div class="table-scroll"><el-table :data="feedbacks" size="small">
+              <div class="table-scroll"><el-table ref="feedbackTableRef" :data="feedbacks" size="small" row-key="id" @selection-change="v => selectedFeedbacks = v">
+                <el-table-column type="selection" width="38"/>
                 <el-table-column label="留言内容" min-width="190"><template #default="s">
-                  <div class="fb-content">{{ s.row.content }}</div>
-                  <div v-if="s.row.reply_text" class="fb-reply">回复：{{ s.row.reply_text }}</div>
+                  <el-tooltip :content="s.row.content || ''" placement="top" :show-after="300">
+                    <div class="fb-content">{{ s.row.content }}</div>
+                  </el-tooltip>
+                  <el-tooltip v-if="s.row.reply_text" :content="s.row.reply_text" placement="top" :show-after="300">
+                    <div class="fb-reply">回复：{{ s.row.reply_text }}</div>
+                  </el-tooltip>
                 </template></el-table-column>
                 <el-table-column label="用户" width="96"><template #default="s">{{ s.row.tg_username || s.row.tg_user_id || '—' }}</template></el-table-column>
                 <el-table-column label="状态" width="84"><template #default="s">
@@ -7583,10 +7650,14 @@ html.dark .card-check{background:rgba(20,24,40,.9)}
 }
 
 /* ⑩ v2.1.32：用户留言板（分发与互动中心 b 板块第三张卡）。
-      留言是自由文本、可能很长也可能带换行，所以正文按原文换行并限制高度，
-      回复压一行浅色块，一眼能分出「用户说的」和「我们回的」。 */
-.fb-content{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5;max-height:64px;overflow:hidden}
+      v2.1.83：正文与回复改单行省略，全文走悬停提示，避免长文本撑爆表格。 */
+.fb-content{line-height:1.5}
 .fb-reply{margin-top:5px;padding:4px 7px;border-left:2px solid var(--yg-tone-green-fg);
   background:var(--yg-tone-green-bg);color:var(--yg-tone-green-fg);border-radius:0 6px 6px 0;
-  font-size:11px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;max-height:56px;overflow:hidden}
+  font-size:11px;line-height:1.5}
+/* v2.1.83：求片 / 投稿标题列与留言正文统一单行省略 + 悬停看全文。
+   必须带 .el-table 前缀，才能压过全局 .el-table .cell{overflow-wrap:anywhere;word-break:break-word}。 */
+.el-table .single-line-ellipsis,.el-table .fb-content,.el-table .fb-reply{
+  min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  overflow-wrap:normal;word-break:normal}
 </style>

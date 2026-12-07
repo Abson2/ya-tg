@@ -1392,7 +1392,7 @@ async def lifespan(app: FastAPI):
         logger.warning("[bot] 退出时轮询状态落库失败（不影响停止）：%s", exc)
 
 
-app = FastAPI(title="Ya-TG", version="2.1.82", lifespan=lifespan)
+app = FastAPI(title="Ya-TG", version="2.1.83", lifespan=lifespan)
 ADMIN = [Depends(check_admin)]
 # 分享中心 v2：所有端点走后台会话鉴权；前端只做管理入口。
 app.include_router(share_center_v2.router, prefix="/api/sc", dependencies=ADMIN)
@@ -1403,7 +1403,7 @@ app.include_router(tg_stats_api.router, prefix="/api/sc", dependencies=ADMIN)
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "timezone": "Asia/Shanghai", "version": "2.1.82", "app": "Ya-TG"}
+    return {"ok": True, "timezone": "Asia/Shanghai", "version": "2.1.83", "app": "Ya-TG"}
 
 
 @app.exception_handler(PoolTimeoutError)
@@ -9113,6 +9113,49 @@ async def contribution_restore_retry(cid: int, db: Session = Depends(get_db)):
             "restore_status_label": contribution_restore.status_label(row.status) if row else None}
 
 
+# v2.1.83：求片 / 投稿 / 留言三张管理表共用的勾选清理入参。
+class BatchIdsInput(BaseModel):
+    ids: list[int]
+
+
+_BATCH_DELETE_MAX = 100
+
+
+def _batch_ids(ids: list[int] | None) -> list[int]:
+    """去重、过滤非法 id、截断上限；保持前端勾选顺序。"""
+    out: list[int] = []
+    seen = set()
+    for raw in (ids or []):
+        try:
+            i = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if i > 0 and i not in seen:
+            seen.add(i)
+            out.append(i)
+        if len(out) >= _BATCH_DELETE_MAX:
+            break
+    return out
+
+
+@app.post("/api/contributions/batch-clean", dependencies=ADMIN)
+def batch_clean_contributions(p: BatchIdsInput, db: Session = Depends(get_db)):
+    """v2.1.83：批量清理勾选的投稿——只删 ya-tg 本地记录，不做任何联动。
+
+    与单条 DELETE 的区别：不连带删除转存记录，也不改 TgtoDrive；
+    需要联动的走单条「删除」按钮。
+    """
+    ids = _batch_ids(p.ids)
+    if not ids:
+        return {"ok": True, "cleaned": 0}
+    rows = list(db.scalars(select(UserContribution).where(UserContribution.id.in_(ids))).all())
+    for c in rows:
+        db.delete(c)
+        add_audit(db, "contribution_cleaned", target_type="contribution", target_id=str(c.id))
+    db.commit()
+    return {"ok": True, "cleaned": len(rows)}
+
+
 @app.delete("/api/contributions/{cid}", dependencies=ADMIN)
 def delete_contribution(cid: int, db: Session = Depends(get_db)):
     """v0.9.10：删除投稿登记行（不动用户、不动 TgtoDrive，纯管理侧清理）。"""
@@ -9162,6 +9205,10 @@ async def add_media_request(p: MediaRequestInput, db: Session = Depends(get_db))
     title = (p.title or "").strip()
     if not title:
         raise HTTPException(400, "请填写影视名称")
+    # v2.1.83：后台「加入监控」与 Bot 求片共用同一校验，一条只能一个作品。
+    title, title_err = bot_listener.validate_single_work_title(title)
+    if title_err:
+        raise HTTPException(400, title_err)
     # v0.9.17.1 #284：同作品去重合并——后台重复加入时不再重复写白名单，只累加计数。
     row, created = bot_listener.upsert_media_request(
         db, tg_user_id="", tg_username="", title=title,
@@ -9249,6 +9296,23 @@ async def handle_media_request(rid: int, p: MediaRequestHandleInput,
     return {"ok": True, "notified": notified, "review_status": r.review_status,
             "sync_ok": sync_ok, "sync": sync_info or "ok",
             "sync_note": r.note or "", "applied": applied}
+
+
+@app.post("/api/media-requests/batch-clean", dependencies=ADMIN)
+def batch_clean_media_requests(p: BatchIdsInput, db: Session = Depends(get_db)):
+    """v2.1.83：批量清理勾选的求片——只删 ya-tg 本地记录，绝不移除 TgtoDrive 白名单。
+
+    与单条 DELETE 的区别：不调用 tgto.remove_keyword；需要联动的走单条「删除」按钮。
+    """
+    ids = _batch_ids(p.ids)
+    if not ids:
+        return {"ok": True, "cleaned": 0}
+    rows = list(db.scalars(select(MediaRequest).where(MediaRequest.id.in_(ids))).all())
+    for r in rows:
+        db.delete(r)
+        add_audit(db, "media_request_cleaned", target_type="media_request", target_id=str(r.id))
+    db.commit()
+    return {"ok": True, "cleaned": len(rows)}
 
 
 @app.delete("/api/media-requests/{rid}", dependencies=ADMIN)
@@ -9355,6 +9419,20 @@ async def reply_feedback(fid: int, p: FeedbackReplyInput, db: Session = Depends(
         notified = await bot_listener.notify_user(db, f.tg_user_id, notice)
     return {"ok": True, "notified": notified, "status": f.status,
             "replied_at": f.replied_at}
+
+
+@app.post("/api/feedback/batch-clean", dependencies=ADMIN)
+def batch_clean_feedbacks(p: BatchIdsInput, db: Session = Depends(get_db)):
+    """v2.1.83：批量清理勾选的留言——只删 ya-tg 本地记录并留审计。"""
+    ids = _batch_ids(p.ids)
+    if not ids:
+        return {"ok": True, "cleaned": 0}
+    rows = list(db.scalars(select(UserFeedback).where(UserFeedback.id.in_(ids))).all())
+    for f in rows:
+        db.delete(f)
+        add_audit(db, "feedback_cleaned", target_type="feedback", target_id=str(f.id))
+    db.commit()
+    return {"ok": True, "cleaned": len(rows)}
 
 
 @app.delete("/api/feedback/{fid}", dependencies=ADMIN)

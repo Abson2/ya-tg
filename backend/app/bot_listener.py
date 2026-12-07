@@ -276,6 +276,40 @@ def save_feedback(db: Session, *, tg_user_id: str, tg_username: str, content: st
     return row
 
 
+# v2.1.83：求片 / 投稿必须「一条一个作品」。线上 2026-12-07 23:05 实测：同一用户把手机里
+# 整段网盘目录（状态栏 + 路径 + 十余部作品 + 更新时间，341–379 字）复制发进 /求片，
+# 被当成一部作品落库；后台表格撑成十几行，采纳时整段文本还会写进 TgtoDrive 白名单。
+_WORK_TITLE_MAX = 60
+_BULK_TITLE_PATTERNS = (
+    re.compile(r"tmdb-\d+", re.I),                     # 系统内部作品标识，不该出现在用户输入
+    re.compile(r"\d{4}-\d{2}-\d{2}"),                  # 网盘列表的更新时间
+    re.compile(r"\d+(?:\.\d+)?\s*(?:KB|MB|GB)\s*/\s*s", re.I),  # 手机状态栏网速
+    re.compile(r"[〈〉<>]"),                             # 路径面包屑（不含中文书名号《》）
+    re.compile(r"更新时间"),
+)
+_CN_WORK_TOKEN = re.compile(r"^[\u4e00-\u9fff]{2,12}$")
+
+
+def validate_single_work_title(title: str) -> tuple[str, str]:
+    """把用户提交的剧名收敛为「一部作品」；返回 (清洗后的标题, 拒绝原因)。
+
+    原因非空表示必须拒绝入库，调用方负责给友好提示，绝不静默截断后落库。
+    只给链接的投稿（title 为空）返回空原因，由调用方按链接路径放行。
+    """
+    t = re.sub(r"\s+", " ", str(title or "")).strip()
+    if not t:
+        return "", ""
+    if len(t) > _WORK_TITLE_MAX:
+        return t, f"一次只提交一部作品，标题最多 {_WORK_TITLE_MAX} 字"
+    for pat in _BULK_TITLE_PATTERNS:
+        if pat.search(t):
+            return t, "一次只提交一部作品，请不要整段复制列表、目录或时间"
+    tokens = t.split()
+    if len(tokens) >= 2 and all(_CN_WORK_TOKEN.match(x) for x in tokens):
+        return t, "一次只提交一部作品，请分开逐条提交"
+    return t, ""
+
+
 # v0.9.17.1 #284：求片按作品去重合并——dedup_key 复用 tgto.keyword_id（与白名单规则
 # id 一一对应），重复求片累加 submit_count 不新增行，后台只显示一条。
 def upsert_media_request(db: Session, *, tg_user_id: str, tg_username: str,
@@ -1814,6 +1848,9 @@ async def handle_text(db: Session, text: str, *, tg_user_id: str = "",
             else:
                 tail.append(b)
         title = " ".join(tail).strip() or arg
+        title, title_err = validate_single_work_title(title)
+        if title_err:
+            return "want_invalid", title_err + "\n例：/求片 傲风"
         # v0.9.8：只给了剧名、没带 TMDB ID → 走候选选择；用户已给 ID 时直接登记（保持兼容）。
         if tmdb_id is None:
             candidates = await search_candidates(db, title)
@@ -1836,6 +1873,9 @@ async def handle_text(db: Session, text: str, *, tg_user_id: str = "",
         if url_err:
             return "contribute_bad_url", url_err + "\n请用 /投稿 剧名 光鸭分享链接 重新提交。"
         title = _ANY_URL_CLEAN.sub("", arg).strip()
+        title, title_err = validate_single_work_title(title)
+        if title_err:
+            return "contribute_bad_title", title_err + "\n例：/投稿 傲风 https://..."
         # v0.9.9 #208：有剧名先走 TMDB 候选，选完补链接，后台拿到中文名/年份/影号。
         # TMDB 未配置/无候选时仍可用用户剧名登记，但绝不再造「未命名投稿」。
         if not share_url and title:
