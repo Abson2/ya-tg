@@ -192,6 +192,10 @@ SLOT_VALID = "valid"
 SLOT_INVALID = "invalid"
 SLOT_NONE = "none"
 
+# v2.1.81：分类轮转游标。它只是「本轮从哪个分类开始取 category_limit 个」的
+# 调度状态，**不是**新的上限；上限仍只从发布规则 config_json 的 category_limit 读。
+CATEGORY_ROTATION_KEY = "category_rotation_index"
+
 # v2.0.5：TMDB 官方 genre 全集为影视分类唯一权威（源 tmdb.py::TMDB_GENRES，27 项）。
 # 设计稿原写「连续剧/院线电影/综艺」，但那不是 TMDB 官方 genre 概念；按用户决策改为
 # 官方全集。category_key 沿用 genre:<规范化中文名>，与 _primary_category 的归类口径
@@ -207,6 +211,47 @@ def _tmdb_genre_catalog() -> list[dict[str, Any]]:
                     "media_type": "tv" if gid in tv_ids else "movie",
                     "source": "tmdb"})
     return out
+
+
+def _default_category_limit() -> int:
+    """新计划版本的默认分类上限：随官方分类字典自适应，不写死 20。
+
+    `genre:unknown` 是懒生成的兜底桶，也算一个真实启用分类（线上实测 28 个），
+    否则「官方字典 27 项 + 未分类」这种新库一建好就注定截断最后一个。
+    已有版本**不回写**这个值：用户的发布规则数字一字不动，只靠下面的轮转治本。
+    """
+    return len(_tmdb_genre_catalog()) + 1
+
+
+def _category_rotation_index(cfg: dict[str, Any], all_cats: list) -> int:
+    """从发布规则配置里读分类轮转起点；没有/脏值一律 0（保持旧行为）。"""
+    if not all_cats:
+        return 0
+    try:
+        raw = int((cfg or {}).get(CATEGORY_ROTATION_KEY) or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, raw) % len(all_cats)
+
+
+def _category_window(all_cats: list, category_limit: int,
+                     rotation_index: int) -> tuple[list, list]:
+    """本轮进入调度的分类窗口 + 窗口外分类。
+
+    v2.1.81 根因治本：旧代码永远 `all_cats[:category_limit]`，线上 28 个启用分类、
+    上限 20，后 8 类里的 29 部可推作品永远进不了 plan_engine。现在保留**数量上限**
+    不变，只把起点按轮转游标移动：从 `rotation_index` 开始连续取 limit 个（环形），
+    但返回时仍按原优先级顺序排列，避免同一窗口内乱序。
+    """
+    cats = list(all_cats or [])
+    limit = max(1, int(category_limit or 1))
+    if len(cats) <= limit:
+        return cats, []
+    start = max(0, int(rotation_index or 0)) % len(cats)
+    selected = {(start + i) % len(cats) for i in range(limit)}
+    kept = [c for i, c in enumerate(cats) if i in selected]
+    dropped = [c for i, c in enumerate(cats) if i not in selected]
+    return kept, dropped
 
 
 def _category_display_name(category_key: str) -> str:
@@ -449,10 +494,11 @@ def ensure_defaults(db: Session) -> None:
     )
     if not version:
         version = SCSharePlanVersion(plan_id=plan.id, version_no=1, status="active",
-                                     config_json=_jdump({"category_limit": 20,
-                                                         "work_limit": 50,
-                                                         "window_start": 0,
-                                                         "window_end": 24}))
+                                     config_json=_jdump({
+                                         "category_limit": _default_category_limit(),
+                                         "work_limit": 50,
+                                         "window_start": 0,
+                                         "window_end": 24}))
         db.add(version)
         db.flush()
         changed = True
@@ -2858,10 +2904,13 @@ def build_even_plan(db: Session) -> dict[str, Any]:
                 "reason": ("当前没有可分配的每小时额度（「每小时推送上限」与周期计划的"
                            "「小时」上限都是 0＝不限），先设一个上限再点一键调度。")}
     category_limit = max(1, int(cfg.get("category_limit") or 20))
-    cats = list(db.scalars(
+    all_cats = list(db.scalars(
         select(SCCategory).where(SCCategory.enabled.is_(True))
         .order_by(SCCategory.priority.desc(), SCCategory.id)
-    ).all())[:category_limit]
+    ).all())
+    # v2.1.81：方案跟随分类轮转窗口，避免新轮入的分类被旧方案「零配额」继续挡住。
+    cats, _rot_dropped = _category_window(
+        all_cats, category_limit, _category_rotation_index(cfg, all_cats))
     if not cats:
         return {"ok": False, "reason": "没有启用中的分类，排期无从谈起。"}
 
@@ -3003,6 +3052,7 @@ def build_even_plan(db: Session) -> dict[str, Any]:
         "base_cap": int(cap),
         "cap_source": cap_source,
         "category_limit": category_limit,
+        "category_rotation_index": _category_rotation_index(cfg, all_cats),
         "categories": len(cats),
         "hours": len(items),
         "slots_total": sum(sum(v.values()) for v in items.values()),
@@ -3049,6 +3099,7 @@ def build_even_plan(db: Session) -> dict[str, Any]:
         "generated_at": plan["generated_at"],
         "base_cap": int(cap),
         "cap_source": cap_source,
+        "category_rotation_index": int(plan.get("category_rotation_index") or 0),
         "categories": len(cats),
         "hours": len(items),
         "slots_total": plan["slots_total"],
@@ -3392,6 +3443,79 @@ def first_dedup_plan(db: Session, *, work_key: str, chat_id: str,
     return "create", None
 
 
+def _first_actionable_dropped_category(db: Session, version, *,
+                                       all_cats: list, dropped: list,
+                                       slots: _SlotIndex,
+                                       live_keys: set[str],
+                                       channels: list,
+                                       work_limit: int) -> str:
+    """窗口外分类里，第一个真有可排作品的 category_key（只读）。
+
+    v2.1.81：只在「本轮一个任务都没建出来」时才调用，不能每 5 秒全库扫。
+    判据与 plan_engine 同源：最新快照 + 在库 + 游标之后 + 首推名额四态，
+    绝不用「有历史快照」冒充「还能推」。扫描量按发布规则的 work_limit 夹住。
+    """
+    if not dropped or not channels or not live_keys:
+        return ""
+    cursors = {str(c.category_key): int(c.last_library_version_id or 0)
+               for c in db.scalars(select(SCCategoryCursor).where(
+                   SCCategoryCursor.plan_version_id == version.id)).all()}
+    latest_ids = (select(func.max(SCLibraryVersion.id))
+                  .group_by(SCLibraryVersion.work_key))
+    for cat in dropped:
+        key = str(cat.category_key or "")
+        q = (select(SCLibraryVersion)
+             .join(SCWorkCategory, SCWorkCategory.work_key == SCLibraryVersion.work_key)
+             .where(SCWorkCategory.category_key == key)
+             .where(SCLibraryVersion.id.in_(latest_ids))
+             .where(SCLibraryVersion.work_key.in_(live_keys))
+             .where(SCLibraryVersion.id > cursors.get(key, 0))
+             .order_by(SCLibraryVersion.id)
+             .limit(work_limit))
+        for lv in db.scalars(q).all():
+            wk = str(lv.work_key or "")
+            for channel in channels:
+                chat_id = str(channel.chat_id or "")
+                dedup = f"{wk}:{channel.id}:first"[:255]
+                action, _reuse = first_dedup_plan(
+                    db, work_key=wk, chat_id=chat_id, dedup=dedup, index=slots)
+                if action != "skip":
+                    return key
+    return ""
+
+
+def _advance_category_rotation(db: Session, version, cfg: dict[str, Any],
+                               all_cats: list, target_key: str) -> bool:
+    """把分类窗口起点移到 target_key；有均匀排期方案时同步重建，避免零配额挡死。"""
+    if not target_key or not all_cats:
+        return False
+    target = next((i for i, c in enumerate(all_cats)
+                   if str(c.category_key or "") == target_key), None)
+    if target is None:
+        return False
+    if target == _category_rotation_index(cfg, all_cats):
+        return False
+    cfg[CATEGORY_ROTATION_KEY] = target
+    version.config_json = _jdump(cfg)
+    had_even_plan = isinstance(cfg.get(EVEN_PLAN_KEY), dict) and bool(
+        (cfg.get(EVEN_PLAN_KEY) or {}).get("items"))
+    db.commit()
+    if had_even_plan:
+        # 旧方案只给旧窗口里的分类分了配额；轮转后必须重建，否则新窗口里的
+        # 分类全部被 `_even_allows` 判成 0 配额，换窗口也照样不出货。
+        try:
+            result = build_even_plan(db)
+        except Exception:
+            db.rollback()
+            result = {"ok": False}
+        if not result.get("ok"):
+            latest = _jload(version.config_json, {})
+            latest.pop(EVEN_PLAN_KEY, None)
+            version.config_json = _jdump(latest)
+            db.commit()
+    return True
+
+
 def _instant_candidates(db: Session, mode: str,
                         limit: int = INSTANT_ROUND_LIMIT, *,
                         now_sh: datetime | None = None) -> list[tuple[str, int, str]]:
@@ -3536,10 +3660,12 @@ def plan_engine(db: Session) -> dict[str, int]:
     # 环形轮转：本轮已经处理过的作品不再重复处理（回绕时可能二次命中）。
     seen_works: set[str] = set()
 
-    categories = list(db.scalars(
+    all_categories = list(db.scalars(
         select(SCCategory).where(SCCategory.enabled.is_(True))
         .order_by(SCCategory.priority.desc(), SCCategory.id)
-    ).all())[:category_limit]
+    ).all())
+    categories, dropped_categories = _category_window(
+        all_categories, category_limit, _category_rotation_index(cfg, all_categories))
     # v2.1.53：均匀排期方案整轮只读一次。下面两处都要用：
     # ① `even_quota`（本小时各分类还能出几部）；② `borrowed_hours`（空档补位时段）。
     # 补位时段里方案是**跨分类时段窗口**指定的 —— 所以那几小时要跳过「单分类缩表」
@@ -3870,6 +3996,16 @@ def plan_engine(db: Session) -> dict[str, int]:
             cursor.status = "idle"
         if hour_max and task_count >= hour_max:
             break
+    # v2.1.81：本轮 0 产出且窗口外真有可排作品 → 把窗口起点移到那个分类。
+    # 只改轮转起点，不动 category_limit、不动用户配置的时段/额度；下一轮（5 秒后）
+    # 就会从新窗口出货。forecast 读同一个起点，预测不会与实跑长期对不上。
+    if task_count == 0 and dropped_categories:
+        target_key = _first_actionable_dropped_category(
+            db, version, all_cats=all_categories, dropped=dropped_categories,
+            slots=slots, live_keys=live_keys, channels=channels,
+            work_limit=work_limit)
+        if target_key:
+            _advance_category_rotation(db, version, cfg, all_categories, target_key)
     db.commit()
     return {"lists": 1, "items": item_count, "tasks": task_count}
 
@@ -4260,8 +4396,11 @@ def forecast_schedule(db: Session, *, scan_limit: int = 4000,
         select(SCCategory).where(SCCategory.enabled.is_(True))
         .order_by(SCCategory.priority.desc(), SCCategory.id)
     ).all())
-    kept = all_cats[:category_limit]
-    dropped = all_cats[category_limit:]
+    # v2.1.81：预测与实跑共用同一个分类轮转起点。窗口外分类仍照旧进 blocked，
+    # 不能因为「将来会轮到」就把当前卡点藏起来。
+    rotation_index = _category_rotation_index(cfg, all_cats)
+    kept, dropped = _category_window(all_cats, category_limit, rotation_index)
+    out["config"]["category_rotation_index"] = rotation_index
     kept_keys = {c.category_key for c in kept}
 
     sched_map = {s.category_key: s for s in db.scalars(
@@ -4678,17 +4817,20 @@ def forecast_schedule(db: Session, *, scan_limit: int = 4000,
                 n += 1
         if n:
             blocked.append({
-                "reason": "分类未进入调度（启用分类数超过上限 %d）" % category_limit,
+                "reason": ("分类未进入当前调度窗口（启用分类数超过上限 %d，"
+                           "本轮从第 %d 个分类开始）"
+                           % (category_limit, rotation_index + 1)),
                 "category": _category_display_name(cat.category_key),
                 "count": n,
             })
     out["blocked"] = blocked
     if blocked:
-        out["reason"] = ("有 %d 个分类、共 %d 部作品排不进队列：分类上限是 %d，但启用中的"
-                         "分类有 %d 个——超出上限的分类不会被调度遍历，永远轮不到"
-                         "（与时段窗口无关）。"
+        out["reason"] = ("有 %d 个分类、共 %d 部作品排不进当前调度窗口：分类上限是 %d，"
+                         "但启用中的分类有 %d 个——本轮只调度其中 %d 个，"
+                         "窗口外的分类这一轮不会被遍历（与时段窗口无关；"
+                         "连续 0 产出时会自动轮到下一窗口）。"
                          % (len(blocked), sum(b["count"] for b in blocked),
-                            category_limit, len(all_cats)))
+                            category_limit, len(all_cats), len(kept)))
     elif not hour_windows:
         out["notes"].append("未配置发布时段：全天都允许排期。")
     return out

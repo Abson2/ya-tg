@@ -166,11 +166,11 @@ def test_version_lock_v2171():
     import json
     root = Path(__file__).resolve().parents[1]
     main = (root / "backend" / "app" / "main.py").read_text(encoding="utf-8")
-    assert 'version="2.1.80"' in main
-    assert '"version": "2.1.80"' in main
+    assert 'version="2.1.81"' in main
+    assert '"version": "2.1.81"' in main
     app = (root / "frontend" / "src" / "App.vue").read_text(encoding="utf-8")
-    assert "v2.1.80 · Asia/Shanghai" in app
+    assert "v2.1.81 · Asia/Shanghai" in app
     pkg = json.loads((root / "frontend" / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.1.80"
+    assert pkg["version"] == "2.1.81"
     readme = (root / "README.md").read_text(encoding="utf-8")
-    assert "当前版本：v2.1.80" in readme
+    assert "当前版本：v2.1.81" in readme
