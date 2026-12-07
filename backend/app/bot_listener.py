@@ -1205,7 +1205,10 @@ def _pick_clear(uid: str) -> None:
 
 
 def _candidates_keyboard(flow: str, candidates: list[dict]) -> dict:
-    """候选选择 inline 键盘：每题一行，最多 8 个，附「跳过/取消」。"""
+    """候选选择 inline 键盘：每题一行，最多 8 个，仅附「取消」。
+
+    v2.1.84：移除「跳过 TMDB，手动填写」——求片 / 投稿必须关联 TMDB 作品。
+    """
     rows = []
     for i, c in enumerate(candidates[:8]):
         title = str(c.get("title") or "?")
@@ -1214,8 +1217,7 @@ def _candidates_keyboard(flow: str, candidates: list[dict]) -> dict:
         label = f"{i + 1}. {title}" + (f" ({year})" if year else "") + f" · {kind}"
         rows.append([{"text": label[:60],
                       "callback_data": f"{CB_PICK}.{flow}.{i}"}])
-    rows.append([{"text": "跳过 TMDB，手动填写", "callback_data": f"{CB_PICK}.{flow}.skip"},
-                 {"text": "取消", "callback_data": f"{CB_PICK}.{flow}.cancel"}])
+    rows.append([{"text": "取消", "callback_data": f"{CB_PICK}.{flow}.cancel"}])
     return {"inline_keyboard": rows}
 
 
@@ -1230,7 +1232,7 @@ def _candidate_caption(flow: str, query: str, candidates: list[dict]) -> str:
         rating = f" ⭐{float(score):.1f}" if score else ""
         lines.append(f"{i + 1}. {title}" + (f"（{year}）" if year else "")
                      + f" · {kind}{rating} · ID {c.get('tmdb_id')}")
-    return "\n".join(lines) + "\n\n选错可点「跳过 TMDB，手动填写」。"
+    return "\n".join(lines) + "\n\n请选择一部（每条求片 / 投稿只代表一部作品）。"
 
 async def notify_user(db: Session, tg_user_id: str, text: str) -> bool:
     """v0.9.2：审核投稿 / 求片后主动回复用户一次（非刷屏，属事务性通知）。
@@ -1295,6 +1297,19 @@ def back_keyboard() -> dict:
     return {"inline_keyboard": [[{"text": "« 返回主菜单", "callback_data": CB_HOME}]]}
 
 
+def _menu_link(db: Session, *, required_key: str, push_key: str) -> str:
+    """菜单里官方频道 / 交流群的可点跳转链接。
+
+    v2.1.84：优先取「未关注时推给用户」的跳转配置（与 restriction_keyboard 一致），
+    为空再退到推送消息的频道/群跳转链接。两者都是管理员显式配好的 t.me 链接。
+    """
+    for key in (required_key, push_key):
+        link = _normalize_tme_link(runtime_config.get(db, key))
+        if link:
+            return link
+    return ""
+
+
 def _chat_ref(raw: str) -> tuple[str, str]:
     """把一个 chat 引用转成 (显示名, t.me 链接或空)。兼容 @用户名 / 数字 ID。"""
     s = str(raw or "").strip()
@@ -1324,22 +1339,36 @@ def _menu_text(db: Session, data: str) -> tuple[str, dict | None]:
     if data == CB_ACTIONS:
         return "求片：提交想看的影视，自动加入关键词监控。\n投稿：登记你的资源分享链接，我们会尽快处理。", actions_keyboard()
     if data == CB_CHANNELS:
+        link = _menu_link(db, required_key="bot_required_channel_link",
+                          push_key="tg_channel_link")
+        if link:
+            keyboard = {"inline_keyboard": [[
+                {"text": "📺 打开官方频道", "url": link}],
+                [{"text": "« 返回主菜单", "callback_data": CB_HOME}]]}
+            return f"📺 官方频道：\n{link}", keyboard
         channels, _ = push_whitelist(db)
         if not channels:
             return "管理员尚未配置官方频道。", back_keyboard()
-        lines = ["📺 官方频道（需管理员权限加入）："]
+        lines = ["📺 官方频道（未配置跳转链接，仅显示推送目标 ID）："]
         for c in channels:
-            name, link = _chat_ref(c)
-            lines.append(f"· {name}" + (f"  {link}" if link else ""))
+            name, c_link = _chat_ref(c)
+            lines.append(f"· {name}" + (f"  {c_link}" if c_link else ""))
         return "\n".join(lines), back_keyboard()
     if data == CB_GROUPS:
+        link = _menu_link(db, required_key="bot_required_group_link",
+                          push_key="tg_group_link")
+        if link:
+            keyboard = {"inline_keyboard": [[
+                {"text": "👥 加入交流群组", "url": link}],
+                [{"text": "« 返回主菜单", "callback_data": CB_HOME}]]}
+            return f"👥 交流群组：\n{link}", keyboard
         _, groups = push_whitelist(db)
         if not groups:
             return "管理员尚未配置交流群组。", back_keyboard()
-        lines = ["👥 交流群组（可直接加入）："]
+        lines = ["👥 交流群组（未配置跳转链接，仅显示推送目标 ID）："]
         for g in groups:
-            name, link = _chat_ref(g)
-            lines.append(f"· {name}" + (f"  {link}" if link else ""))
+            name, g_link = _chat_ref(g)
+            lines.append(f"· {name}" + (f"  {g_link}" if g_link else ""))
         return "\n".join(lines), back_keyboard()
     if data == CB_WANT:
         return ("🎬 求片：直接发送剧名，我会列出 TMDB 候选让你点选（推荐）。\n"
@@ -1390,10 +1419,9 @@ async def _handle_pick(db: Session, token: str, data: str, *, uid: str, chat_id:
                                    "候选已过期，请重新输入剧名发起求片/投稿。", main_keyboard())
     if token_part == "skip":
         _pick_clear(uid)
-        hint = ("请手动发送：/求片 剧名 TMDB_ID 季" if flow == FLOW_WANT else
-                "请手动发送：/投稿 标题 光鸭链接")
         return await _edit_or_send(db, token, chat_id, message_id,
-                                   f"已跳过 TMDB 候选。{hint}", main_keyboard())
+                                   "求片和投稿都必须关联 TMDB 作品，请重新输入剧名并从候选里点选一部。",
+                                   main_keyboard())
     try:
         idx = int(token_part)
     except ValueError:
@@ -1408,6 +1436,11 @@ async def _handle_pick(db: Session, token: str, data: str, *, uid: str, chat_id:
     tmdb_id = int(chosen["tmdb_id"]) if str(chosen.get("tmdb_id") or "").isdigit() else None
     media_type = str(chosen.get("media_type") or "") or "tv"
     year = str(chosen.get("year") or "")
+    # v2.1.84：候选必须带有效 TMDB ID，否则拒绝，绝不落无关联记录。
+    if not tmdb_id:
+        _pick_clear(uid)
+        return await _edit_or_send(db, token, chat_id, message_id,
+                                   "该候选缺少有效的 TMDB 标识，未提交，请重新搜索。", main_keyboard())
 
     if flow == FLOW_WANT:
         # v0.9.13 #254：白名单写入后移到「管理员审核通过」时执行（见 main.handle_media_request），
@@ -1633,8 +1666,8 @@ async def _do_search(db: Session, keyword: str) -> tuple[str, list[int]]:
 async def search_candidates(db: Session, query: str, media_type: str = "") -> list[dict]:
     """TMDB 中文候选搜索：默认双路（剧+影）并按查询词相关性排序。
 
-    TMDB 未配置 / 网络异常时返回空列表，调用方据此降级到旧的直接登记流程，
-    保证「TMDB 挂了也能投稿求片」。
+    TMDB 未配置 / 网络异常时返回空列表；v2.1.84 起调用方据此**明确拒绝**，
+    不再降级到旧的直接登记流程，保证每条求片 / 投稿都关联 TMDB 作品。
     """
     q = (query or "").strip()
     if not q:
@@ -1674,6 +1707,66 @@ def _fmt_title(c: dict) -> str:
     title = str(c.get("title") or "").strip()
     year = str(c.get("year") or "").strip()
     return f"{title}（{year}）" if title and year else (title or year)
+
+
+# v2.1.84：求片 / 投稿必须 TMDB 关联，一条记录只代表一部作品。
+# 用户口径（2026-12-08）：不允许自定义提交；手填 ID 也以 TMDB 官方名为准；
+# 搜不到候选 / 限流 / 超时一律明确拒绝，绝不落「无 TMDB 关联」的记录。
+async def resolve_official_work(db: Session, *, tmdb_id: int | None = None,
+                                query: str = "", media_type: str = "") -> dict | None:
+    """把用户输入解析成 TMDB 官方作品；任何拿不到官方详情的情况返回 None。
+
+    - 给了 tmdb_id：精确反查 ID（含类型探测），用官方名覆盖用户手填文本。
+    - 只给剧名：双路搜索，仅当**唯一命中**时采用（多条候选须由用户在界面点选，
+      不让系统猜第一部，避免串台）；无结果 / 限流 / 超时均返回 None。
+    返回的 dict 字段：tmdb_id / title / year / media_type / official / season。
+    """
+    try:
+        if not tmdb.configured(db):
+            return None
+        if tmdb_id and int(tmdb_id) > 0:
+            preferred = media_type if media_type in ("movie", "tv") else "movie"
+            data, mt = await tmdb.detail_by_id_any(
+                int(tmdb_id), preferred, db, scenario=tmdb.BOT)
+            if not data or not data.get("tmdb_id"):
+                return None
+            return {"tmdb_id": int(data["tmdb_id"]),
+                    "title": _fmt_title(data),
+                    "official": str(data.get("title") or "").strip(),
+                    "year": str(data.get("year") or ""),
+                    "media_type": mt or str(data.get("media_type") or ""),
+                    "season": None}
+        q = (query or "").strip()
+        if not q:
+            return None
+        rows = await tmdb.search(q, media_type if media_type in ("movie", "tv") else None,
+                                 db, scenario=tmdb.BOT)
+        if not rows:
+            return None
+        ranked = tmdb.rank(rows, {"clean_title": q})
+        # 只对「唯一候选」自动确认；多候选必须走界面点选，系统不猜第一部。
+        seen = {(str(x.get("tmdb_id") or ""), str(x.get("media_type") or ""))
+                for x in ranked}
+        if len(seen) > 1:
+            return None
+        d = ranked[0]
+        mt = str(d.get("media_type") or "")
+        if not str(d.get("tmdb_id") or "").isdigit():
+            return None
+        return {"tmdb_id": int(d["tmdb_id"]),
+                "title": _fmt_title(d),
+                "official": str(d.get("title") or "").strip(),
+                "year": str(d.get("year") or ""),
+                "media_type": mt,
+                "season": None}
+    except Exception:
+        # 限流 / 网络 / 5xx / 404 / 未配置：一律拿不到官方详情 → 拒绝，不降级裸落库。
+        return None
+
+
+def official_work_to_row(work: dict) -> str:
+    """落库标题只用 TMDB 官方名（含年份），绝不回写用户自定义文本。"""
+    return str(work.get("title") or "").strip()[:512]
 
 
 async def handle_text(db: Session, text: str, *, tg_user_id: str = "",
@@ -1835,7 +1928,7 @@ async def handle_text(db: Session, text: str, *, tg_user_id: str = "",
 
     if builtin == "求片":
         if not arg:
-            return "want_invalid", "用法：/求片 剧名 [TMDB ID] [季]\n例：/求片 伟大的长征 297253 1\n也可直接输入剧名，我会列出 TMDB 候选让你选。"
+            return "want_invalid", "用法：/求片 剧名（我会列出 TMDB 候选让你点选）\n也可：/求片 剧名 TMDB_ID 季"
         bits = arg.split()
         tmdb_id = None
         season = None
@@ -1851,20 +1944,33 @@ async def handle_text(db: Session, text: str, *, tg_user_id: str = "",
         title, title_err = validate_single_work_title(title)
         if title_err:
             return "want_invalid", title_err + "\n例：/求片 傲风"
-        # v0.9.8：只给了剧名、没带 TMDB ID → 走候选选择；用户已给 ID 时直接登记（保持兼容）。
+
+        # v2.1.84：必须 TMDB 关联。只给剧名时先列候选，多候选让用户点选。
         if tmdb_id is None:
             candidates = await search_candidates(db, title)
             if candidates:
                 _pick_set(tg_user_id, FLOW_WANT, title, candidates)
                 return "want_pick", _candidate_caption(FLOW_WANT, title, candidates)
-        # v0.9.13 #254：白名单写入后移到「审核通过」时执行；提交只登记待审核。
-        # 同步细节（成功/失败）只写后台 note，绝不发给用户。
-        # v0.9.17.1 #284：同作品去重合并。
+            return ("want_no_tmdb",
+                    f"没找到「{title}」的 TMDB 记录，或 TMDB 暂时不可用，未登记。"
+                    "请换个更准确的剧名，或稍后重试——每条求片都必须关联 TMDB 作品。")
+
+        # 带了 ID：反查官方名覆盖手填文本；拿不到官方详情一律拒绝，不裸落库。
+        work = await resolve_official_work(
+            db, tmdb_id=tmdb_id, query=title,
+            media_type="tv" if season else "")
+        if not work:
+            return ("want_no_tmdb",
+                    f"TMDB ID {tmdb_id} 没有查到有效作品，或 TMDB 暂时不可用，未登记。"
+                    "请确认 ID 正确或稍后重试。")
+        final_title = official_work_to_row(work)
         req, created = upsert_media_request(
             db, tg_user_id=str(tg_user_id), tg_username=tg_username,
-            title=title, tmdb_id=tmdb_id, media_type="tv" if season else "", season=season)
-        reply = (f"已登记「{title}」，我们会尽快处理，感谢支持！" if created else
-                 f"「{title}」已有其它用户求片，已合并登记（累计 {req.submit_count} 次），感谢支持！")
+            title=final_title, tmdb_id=work["tmdb_id"],
+            media_type=work["media_type"] or ("tv" if season else ""),
+            year=work["year"], season=season)
+        reply = (f"已登记「{final_title}」，我们会尽快处理，感谢支持！" if created else
+                 f"「{final_title}」已有其它用户求片，已合并登记（累计 {req.submit_count} 次），感谢支持！")
         return "want", reply
 
     if builtin == "投稿":
@@ -1876,26 +1982,20 @@ async def handle_text(db: Session, text: str, *, tg_user_id: str = "",
         title, title_err = validate_single_work_title(title)
         if title_err:
             return "contribute_bad_title", title_err + "\n例：/投稿 傲风 https://..."
-        # v0.9.9 #208：有剧名先走 TMDB 候选，选完补链接，后台拿到中文名/年份/影号。
-        # TMDB 未配置/无候选时仍可用用户剧名登记，但绝不再造「未命名投稿」。
-        if not share_url and title:
+        # v2.1.84：投稿必须 TMDB 关联。有剧名先列候选，多候选让用户点选后补链接。
+        if not title and not share_url:
+            return "contribute_need_title", "请告诉我影视名称，我会列出 TMDB 候选让你点选。"
+        if title:
             candidates = await search_candidates(db, title)
             if candidates:
-                _pick_set(tg_user_id, FLOW_CONTRIB, title, candidates)
+                _pick_set(tg_user_id, FLOW_CONTRIB, title, candidates, secret=share_url)
                 return "contribute_pick", _candidate_caption(FLOW_CONTRIB, title, candidates)
-        if not title and not share_url:
-            return "contribute_need_title", "请告诉我影视名称，或直接粘贴光鸭分享链接。"
-        # v0.9.18：只给链接、没给剧名且无候选 → final_title 用链接；链接已在上游校验为光鸭链接
-        final_title = (title or share_url)[:512]
-        row, created = upsert_contribution(
-            db, tg_user_id=str(tg_user_id), tg_username=tg_username,
-            title=final_title, content=raw[:4000], share_url=share_url,
-            note="投稿转存接口待验证，当前仅登记，不自动入库")
-        # v0.9.9 #208：用户侧只给友好确认，「转存接口待验证」等管理员信息只在后台 note
-        thanks = (f"投稿已登记：{final_title}\n感谢支持，我们会尽快处理。"
-                  if created else
-                  f"「{final_title}」已有其它用户投稿，已合并登记（累计 {row.submit_count} 次），感谢支持！")
-        return "contribute", thanks
+            return ("contribute_no_tmdb",
+                    f"没找到「{title}」的 TMDB 记录，或 TMDB 暂时不可用，未登记。"
+                    "请换个更准确的剧名，或稍后重试——每条投稿都必须关联 TMDB 作品。")
+        # 只给了链接、没给剧名：无法关联 TMDB，明确拒绝（v2.1.84 不允许自定义提交）。
+        return ("contribute_no_tmdb",
+                "只有链接无法确定对应的 TMDB 作品，未登记。请按「/投稿 剧名 链接」提交。")
 
     if custom:
         return "custom", str(custom.get("reply") or custom.get("description") or "已收到指令。")

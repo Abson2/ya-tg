@@ -2,8 +2,8 @@
 
 锁死以下红线：
   - #207：每个 token 首次轮询自动清空一次旧项目残留的 "/" 指令栏，指纹去重只清一次。
-  - #208：投稿不再产出「未命名投稿」；用户回执不含「转存接口/暂不自动入库/管理员审核」等后台状态
-          （这些只写后台 note）。
+  - #208：投稿不再产出「未命名投稿」；v2.1.84 起无 TMDB 关联的投稿直接拒绝，
+          用户回执不含「转存接口/暂不自动入库/管理员审核」等后台状态（这些只写后台 note）。
   - #209：点「求片/投稿」裸命令进入文字会话态，后续直接输入文字即可，无需 / 命令；
           结束词与 inline「结束交互」按钮都能清会话；poll_once 在会话态附结束键盘。
 """
@@ -151,30 +151,34 @@ def test_end_flow_keyboard_carries_callback():
 
 
 # ---------- #208 投稿后台信息不外泄 ----------
-def test_contribute_link_never_unnamed(db):
+def test_contribute_link_without_tmdb_is_rejected(db):
+    """v2.1.84：只给链接、没有 TMDB 作品，明确拒绝且不落任何投稿。"""
     with patch.object(bot_listener, "search_candidates", new=_fake_search([])):
         action, reply = asyncio.run(bot_listener.handle_text(
             db, "投稿 https://www.guangyapan.com/s/abc123", tg_user_id="u6"))
-    assert action == "contribute"
-    assert "未命名投稿" not in reply
-    db.flush()  # autoflush=False：写完即查必须先 flush
-    row = db.query(UserContribution).order_by(UserContribution.id.desc()).first()
-    assert row is not None and "未命名" not in (row.title or "")
+    assert action == "contribute_no_tmdb"
+    assert "未登记" in reply
+    for bad in BANNED_USER_TEXT:
+        assert bad not in reply
+    db.flush()
+    assert db.query(UserContribution).count() == 0
 
 
 def test_user_reply_has_no_internal_state(db):
+    """v2.1.84：无 TMDB 候选的投稿 / 求片都拒绝，拒绝文案不泄内部状态、不落库。"""
     with patch.object(bot_listener, "search_candidates", new=_fake_search([])), \
          patch.object(bot_listener.tgto, "upsert_keyword",
-                      new=AsyncMock(return_value={"ok": True})):
-        _, r1 = asyncio.run(bot_listener.handle_text(db, "投稿 某剧", tg_user_id="u7"))
-        _, r2 = asyncio.run(bot_listener.handle_text(db, "求片 另一剧", tg_user_id="u7"))
+                      new=AsyncMock(return_value={"ok": True})) as fake_sync:
+        a1, r1 = asyncio.run(bot_listener.handle_text(db, "投稿 某剧", tg_user_id="u7"))
+        a2, r2 = asyncio.run(bot_listener.handle_text(db, "求片 另一剧", tg_user_id="u7"))
+    assert (a1, a2) == ("contribute_no_tmdb", "want_no_tmdb")
     for r in (r1, r2):
         for bad in BANNED_USER_TEXT:
             assert bad not in r, (bad, r)
-    # 后台 note 仍保留内部状态，供管理员排查
+    fake_sync.assert_not_called()
     db.flush()
-    row = db.query(UserContribution).order_by(UserContribution.id.desc()).first()
-    assert row is not None and "转存接口" in (row.note or "")
+    assert db.query(UserContribution).count() == 0
+    assert db.query(MediaRequest).count() == 0
 
 
 def test_contribute_picked_then_link_reply_is_clean(db):

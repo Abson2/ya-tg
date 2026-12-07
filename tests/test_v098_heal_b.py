@@ -1,4 +1,8 @@
-"""v0.9.8 止血组 B：求片用户反馈边界 + 后台审核 + 用户账号记录。"""
+"""v0.9.8 止血组 B：求片用户反馈边界 + 后台审核 + 用户账号记录。
+
+v2.1.84 起求片/投稿必须关联 TMDB：这些用例改用「带 TMDB ID 反查官方名」或
+「候选点选」路径落库，继续验证用户回复不泄管理员错误、投稿记录用户账号。
+"""
 import asyncio
 import json
 from pathlib import Path
@@ -35,13 +39,22 @@ def session():
 
 
 # ---- 1. 求片用户回复不暴露 TgtoDrive 管理员错误 ----
+async def _official_want(db, **kw):
+    """v2.1.84：带 TMDB ID 的求片走官方详情，模拟反查成功。"""
+    tmdb_id = int(kw.get("tmdb_id") or 297253)
+    title = str(kw.get("query") or "伟大的长征").strip() or "伟大的长征"
+    return {"tmdb_id": tmdb_id, "title": title, "official": title,
+            "year": "", "media_type": "tv", "season": None}
+
+
 def test_want_reply_hides_admin_tgto_error(session):
     async def boom(*a, **k):
         raise RuntimeError("尚未配置 TgtoDrive 地址，请先在互动设置里填写")
 
-    with patch("app.bot_listener.tgto.upsert_keyword", new=AsyncMock(side_effect=boom)):
+    with patch("app.bot_listener.tgto.upsert_keyword", new=AsyncMock(side_effect=boom)), \
+         patch.object(bot_listener, "resolve_official_work", _official_want):
         action, reply = _run(bot_listener.handle_text(
-            session, "/求片 伟大的长征", tg_user_id="123", tg_username="alice"))
+            session, "/求片 伟大的长征 297253 1", tg_user_id="123", tg_username="alice"))
     assert action == "want"
     assert "TgtoDrive" not in reply and "配置" not in reply and "互动设置" not in reply
     assert "已登记" in reply
@@ -57,8 +70,10 @@ def test_want_reply_hides_keyword_sync_fail_message(session):
     async def fail(*a, **k):
         return {"ok": False, "message": "TgtoDrive API 不可达"}
 
-    with patch("app.bot_listener.tgto.upsert_keyword", new=AsyncMock(side_effect=fail)):
-        action, reply = _run(bot_listener.handle_text(session, "/求片 测试剧", tg_user_id="9"))
+    with patch("app.bot_listener.tgto.upsert_keyword", new=AsyncMock(side_effect=fail)), \
+         patch.object(bot_listener, "resolve_official_work", _official_want):
+        action, reply = _run(bot_listener.handle_text(
+            session, "/求片 测试剧 297253", tg_user_id="9"))
     assert "TgtoDrive" not in reply and "不可达" not in reply
     assert rows_ok(session)
 
@@ -70,13 +85,23 @@ def rows_ok(session):
 
 
 def test_contribution_records_user_account(session):
-    action, reply = _run(bot_listener.handle_text(
-        session, "/投稿 我的片子 https://www.guangyapan.com/s/abc", tg_user_id="77", tg_username="bob"))
-    assert action == "contribute"
+    """v2.1.84：投稿走 TMDB 候选点选后落库，用户账号与链接必须保留。"""
+    bot_listener._pick_sessions.clear()
+    candidates = [{"tmdb_id": 135646, "title": "我的片子", "year": "2024",
+                   "media_type": "tv", "vote_average": 8.0}]
+    url = "https://www.guangyapan.com/s/abc"
+    bot_listener._pick_set("77", bot_listener.FLOW_CONTRIB, "我的片子",
+                           candidates, secret=url)
+    with patch.object(bot_listener, "_edit_or_send", new=AsyncMock(return_value="pick")):
+        _run(bot_listener._handle_pick(
+            session, "tok", "pk.contribute.0", uid="77", chat_id="77",
+            message_id=1, tg_username="bob"))
     session.flush()  # handle_text 只 add 不 commit
     c = session.query(UserContribution).first()
+    assert c is not None and c.tmdb_id == 135646
     assert c.tg_user_id == "77" and c.tg_username == "bob"
-    assert c.share_url == "https://www.guangyapan.com/s/abc"
+    assert c.share_url == url
+    bot_listener._pick_sessions.clear()
 
 
 # ---- 2. 求片后台审核：采纳 / 拒绝（原因反馈）/ 删除 ----

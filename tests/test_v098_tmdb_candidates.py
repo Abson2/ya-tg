@@ -4,7 +4,7 @@
   1. 无 ID 剧名 → TMDB 候选列表（求片/投稿）
   2. 候选点选落库，记录影号/中文名/年份/类型
   3. 投稿选完候选后补链接落库
-  4. TMDB 不可用降级到旧直接登记
+  4. TMDB 不可用明确拒绝，不降级裸落库（v2.1.84 用户口径）
   5. TMDB 分场景限流（bot 频次低、间隔久；scan 独立）
 """
 import asyncio
@@ -112,23 +112,27 @@ def test_contribute_pick_then_link(session):
     assert "十万狂花入梦来" in c.title
 
 
-def test_contribute_with_link_keeps_direct_legacy(session):
-    action, reply = _run(bot_listener.handle_text(
-        session, "/投稿 我的片子 https://www.guangyapan.com/s/a", tg_user_id="u4"))
-    assert action == "contribute"
+def test_contribute_with_link_requires_tmdb(session):
+    """v2.1.84：标题 + 链接但无 TMDB 候选，必须拒绝，不落库。"""
+    with patch.object(bot_listener, "search_candidates", new=AsyncMock(return_value=[])):
+        action, reply = _run(bot_listener.handle_text(
+            session, "/投稿 我的片子 https://www.guangyapan.com/s/a", tg_user_id="u4"))
+    assert action == "contribute_no_tmdb"
+    assert "未登记" in reply and "TMDB" in reply
     session.flush()
-    c = session.query(UserContribution).first()
-    assert c.share_url == "https://www.guangyapan.com/s/a" and c.tmdb_id is None
+    assert session.query(UserContribution).count() == 0
 
 
-def test_want_tmdb_unavailable_degrades_to_direct(session):
+def test_want_tmdb_unavailable_rejects_direct(session):
+    """v2.1.84：TMDB 无候选 / 不可用 → 明确拒绝，绝不留旧版裸落库后门。"""
     with patch.object(bot_listener, "search_candidates", new=AsyncMock(return_value=[])):
         with patch.object(bot_listener.tgto, "upsert_keyword",
-                          new=AsyncMock(return_value={"ok": False})):
+                          new=AsyncMock(return_value={"ok": False})) as fake_sync:
             action, reply = _run(bot_listener.handle_text(
                 session, "/求片 某剧", tg_user_id="u5"))
-    assert action == "want" and "已登记" in reply
-    assert session.query(MediaRequest).count() == 1
+    assert action == "want_no_tmdb" and "未登记" in reply
+    assert session.query(MediaRequest).count() == 0
+    fake_sync.assert_not_called()
 
 
 def test_pick_cancel_and_skip_clear_session(session):

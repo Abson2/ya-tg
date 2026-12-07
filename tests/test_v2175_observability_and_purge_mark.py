@@ -288,11 +288,11 @@ def test_delete_logs_are_warning():
 # ===========================================================================
 def test_version_lock_v2175():
     main = (ROOT / "backend" / "app" / "main.py").read_text(encoding="utf-8")
-    assert 'version="2.1.83"' in main
-    assert '"version": "2.1.83"' in main
+    assert 'version="2.1.84"' in main
+    assert '"version": "2.1.84"' in main
     app = (ROOT / "frontend" / "src" / "App.vue").read_text(encoding="utf-8")
-    assert "v2.1.83 · Asia/Shanghai" in app
+    assert "v2.1.84 · Asia/Shanghai" in app
     pkg = json.loads((ROOT / "frontend" / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.1.83"
+    assert pkg["version"] == "2.1.84"
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "当前版本：v2.1.83" in readme
+    assert "当前版本：v2.1.84" in readme

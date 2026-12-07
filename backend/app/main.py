@@ -1392,7 +1392,7 @@ async def lifespan(app: FastAPI):
         logger.warning("[bot] 退出时轮询状态落库失败（不影响停止）：%s", exc)
 
 
-app = FastAPI(title="Ya-TG", version="2.1.83", lifespan=lifespan)
+app = FastAPI(title="Ya-TG", version="2.1.84", lifespan=lifespan)
 ADMIN = [Depends(check_admin)]
 # 分享中心 v2：所有端点走后台会话鉴权；前端只做管理入口。
 app.include_router(share_center_v2.router, prefix="/api/sc", dependencies=ADMIN)
@@ -1403,7 +1403,7 @@ app.include_router(tg_stats_api.router, prefix="/api/sc", dependencies=ADMIN)
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "timezone": "Asia/Shanghai", "version": "2.1.83", "app": "Ya-TG"}
+    return {"ok": True, "timezone": "Asia/Shanghai", "version": "2.1.84", "app": "Ya-TG"}
 
 
 @app.exception_handler(PoolTimeoutError)
@@ -9194,29 +9194,35 @@ def media_requests(limit: int = 100, db: Session = Depends(get_db)):
 
 
 class MediaRequestInput(BaseModel):
-    title: str
-    tmdb_id: int | None = None
+    tmdb_id: int
     media_type: str = "tv"
     season: int | None = None
 
 
 @app.post("/api/media-requests", dependencies=ADMIN)
 async def add_media_request(p: MediaRequestInput, db: Session = Depends(get_db)):
-    title = (p.title or "").strip()
-    if not title:
-        raise HTTPException(400, "请填写影视名称")
-    # v2.1.83：后台「加入监控」与 Bot 求片共用同一校验，一条只能一个作品。
-    title, title_err = bot_listener.validate_single_work_title(title)
-    if title_err:
-        raise HTTPException(400, title_err)
+    """v2.1.84：后台加入监控必须先经 TMDB 候选选定，tmdb_id 必填。
+
+    标题一律用 TMDB 官方名覆盖，不接受自定义文本；反查不到官方详情明确拒绝。
+    """
+    if int(p.tmdb_id or 0) <= 0:
+        raise HTTPException(400, "必须先从 TMDB 候选选定作品，不能自定义提交")
+    work = await bot_listener.resolve_official_work(
+        db, tmdb_id=int(p.tmdb_id),
+        media_type=p.media_type if p.media_type in ("movie", "tv") else "")
+    if not work:
+        raise HTTPException(400, "TMDB 未查到该作品或暂时不可用，未加入监控")
+    title = bot_listener.official_work_to_row(work)
+    media_type = work["media_type"] or p.media_type
     # v0.9.17.1 #284：同作品去重合并——后台重复加入时不再重复写白名单，只累加计数。
     row, created = bot_listener.upsert_media_request(
         db, tg_user_id="", tg_username="", title=title,
-        tmdb_id=p.tmdb_id, media_type=p.media_type, season=p.season)
+        tmdb_id=work["tmdb_id"], media_type=media_type,
+        year=work["year"], season=p.season)
     if created:
         try:
-            r = await tgto.upsert_keyword(db, title=title, tmdb_id=p.tmdb_id,
-                                          media_type=p.media_type, season=p.season)
+            r = await tgto.upsert_keyword(db, title=title, tmdb_id=work["tmdb_id"],
+                                          media_type=media_type, season=p.season)
             row.status = "synced" if r.get("ok") else "failed"
             row.note = (r.get("detail") or r.get("message") or r.get("status") or "")[:300]
             if r.get("ok"):

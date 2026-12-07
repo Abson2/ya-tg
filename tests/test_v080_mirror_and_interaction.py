@@ -10,7 +10,7 @@
   - TgtoDrive 关键词只增/改本项目规则，绝不覆盖原有规则。
 """
 import asyncio
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from sqlalchemy import select
@@ -456,17 +456,31 @@ def test_tgto_conflict_does_not_overwrite_foreign_rule(db):
 
 # ---------- 7. Bot 消息：投稿只登记、想看走关键词 ----------
 def test_bot_listener_want_and_contribute(db):
+    """v2.1.84：求片带 TMDB ID、投稿走候选点选，其余行为保持原口径。"""
     async def fake_keyword(db_, **kw):
         return {"ok": True, "status": "created", "rule_id": "kw_135646_1"}
 
-    with patch("app.bot_listener.tgto.upsert_keyword", fake_keyword):
+    official = {"tmdb_id": 297253, "title": "伟大的长征", "official": "伟大的长征",
+                "year": "", "media_type": "tv", "season": None}
+    bot_listener._pick_sessions.clear()
+    candidates = [{"tmdb_id": 135646, "title": "某剧", "year": "",
+                   "media_type": "tv", "vote_average": 8.0}]
+    url = "https://www.guangyapan.com/s/x"
+    bot_listener._pick_set("42", bot_listener.FLOW_CONTRIB, "某剧",
+                           candidates, secret=url)
+
+    with patch("app.bot_listener.tgto.upsert_keyword", fake_keyword), \
+         patch.object(bot_listener, "resolve_official_work",
+                      new=AsyncMock(return_value=official)), \
+         patch.object(bot_listener, "_edit_or_send",
+                      new=AsyncMock(return_value="pick")):
         act, reply = asyncio.run(bot_listener.handle_text(
             db, "/want 伟大的长征 297253 1", tg_user_id="42", tg_username="u"))
         # v0.9.8：用户回复只报「已登记」，不暴露 TgtoDrive 同步细节（管理员侧信息）
         assert act == "want" and "已登记" in reply and "TgtoDrive" not in reply
-        act2, reply2 = asyncio.run(bot_listener.handle_text(
-            db, "/contribute 某剧 https://www.guangyapan.com/s/x", tg_user_id="42"))
-        assert act2 == "contribute" and "登记" in reply2
+        asyncio.run(bot_listener._handle_pick(
+            db, "tok", "pk.contribute.0", uid="42", chat_id="42", message_id=1))
+    bot_listener._pick_sessions.clear()
     db.commit()
     req = db.scalar(select(MediaRequest))
     # v0.9.13 #254：提交只登记待审核，白名单写入后移到管理员审核通过时执行

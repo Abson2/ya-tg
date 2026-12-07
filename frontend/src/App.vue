@@ -814,6 +814,8 @@ function clearInteractionSelections() {
   selectedFeedbacks.value = []
 }
 const interactionSaving = ref(false), tgtoTesting = ref(false), wantTitle = ref('')
+// v2.1.84：后台加入监控必须先选 TMDB 候选，一条记录只代表一部作品
+const wantSearching = ref(false), wantCandidates = ref([]), wantDialog = ref(false), wantPicked = ref(null)
 // v0.9.8 #194：推送效果报表（只展示后端真实可得指标）
 const pushStats = ref({ series: [], totals: {}, unavailable: [], available: [], period: 'day', days: 30 })
 const statsPeriod = ref('day'), statsDays = ref(30), statsLoading = ref(false)
@@ -2533,9 +2535,28 @@ async function batchCleanFeedbacks() {
 async function addWant() {
   const t = String(wantTitle.value || '').trim()
   if (!t) { ElMessage.warning('请填写影视名称'); return }
+  wantSearching.value = true
+  wantCandidates.value = []
+  wantPicked.value = null
   try {
-    const d = await api('/media-requests', { method: 'POST', body: JSON.stringify({ title: t, media_type: 'tv' }) }, 60000)
-    ElMessage[d.status === 'synced' ? 'success' : 'warning'](`${t}：${d.status === 'synced' ? '关键词已生效' : (d.note || '仅登记，未同步')}`)
+    // v2.1.84：先搜 TMDB 候选；无候选 / 接口失败不落库。
+    const raw = await api(`/tmdb/search?q=${encodeURIComponent(t)}&media_type=tv`)
+    const list = Array.isArray(raw) ? raw : (raw?.candidates || [])
+    const movies = await api(`/tmdb/search?q=${encodeURIComponent(t)}&media_type=movie`).catch(() => [])
+    wantCandidates.value = [...list, ...(Array.isArray(movies) ? movies : [])].slice(0, 12)
+    if (!wantCandidates.value.length) { ElMessage.warning('没有找到对应的 TMDB 作品，未加入监控'); return }
+    wantDialog.value = true
+  } catch (e) { ElMessage.error(e.message || 'TMDB 搜索失败，未加入监控') }
+  finally { wantSearching.value = false }
+}
+async function confirmWantCandidate() {
+  const c = wantPicked.value
+  if (!c || !c.tmdb_id) { ElMessage.warning('请先点选一个 TMDB 候选'); return }
+  try {
+    const d = await api('/media-requests', { method: 'POST',
+      body: JSON.stringify({ tmdb_id: c.tmdb_id, media_type: c.media_type || 'tv', season: null }) }, 60000)
+    ElMessage[d.status === 'synced' ? 'success' : 'warning'](`${c.title || d.title || '作品'}：${d.status === 'synced' ? '关键词已生效' : (d.note || '仅登记，未同步')}`)
+    wantDialog.value = false
     wantTitle.value = ''
     await load()
   } catch (e) { ElMessage.error(e.message) }
@@ -4006,7 +4027,7 @@ onUnmounted(() => { clearInterval(clockTimer); clearInterval(webqrTimer); clearT
       <div class="sidebar-foot">
         <div class="foot-status"><span class="dot" :class="overview.auth === 'ok' ? 'on' : 'off'"></span>{{ overview.auth === 'ok' ? '光鸭已授权' : '光鸭未授权' }}</div>
         <div class="foot-version">
-          <span>v2.1.83 · Asia/Shanghai</span>
+          <span>v2.1.84 · Asia/Shanghai</span>
           <a class="foot-gh" href="https://github.com/Abson2/ya-tg" target="_blank" rel="noopener noreferrer" title="在 GitHub 查看 Ya-TG 开源项目">GitHub</a>
         </div>
       </div>
@@ -4878,7 +4899,8 @@ onUnmounted(() => { clearInterval(clockTimer); clearInterval(webqrTimer); clearT
               <div class="panel-head"><h3>用户求片（我想看）</h3>
                 <el-button size="small" type="warning" plain style="margin-left:auto" :disabled="!selectedWants.length" @click="batchCleanWants">批量清理{{ selectedWants.length ? `(${selectedWants.length})` : '' }}</el-button>
               </div>
-              <div class="inline-form"><el-input v-model="wantTitle" placeholder="影视名称" style="width:220px"/><el-button type="primary" @click="addWant">加入监控</el-button></div>
+              <div class="inline-form"><el-input v-model="wantTitle" placeholder="影视名称（将搜索 TMDB 候选）" style="width:220px"/><el-button type="primary" :loading="wantSearching" @click="addWant">搜索候选</el-button></div>
+              <p class="hint" style="margin:0 0 8px">每条求片只代表一部作品，必须点选 TMDB 候选，不接受自定义剧名。</p>
               <div class="table-scroll"><el-table ref="wantTableRef" :data="mediaRequests" size="small" row-key="id" @selection-change="v => selectedWants = v">
                 <el-table-column type="selection" width="38"/>
                 <el-table-column label="影视名称（TMDB 候选）" min-width="180"><template #default="s">
@@ -4968,6 +4990,23 @@ onUnmounted(() => { clearInterval(clockTimer); clearInterval(webqrTimer); clearT
               <p class="hint">用户在 Bot 里点「建议/反馈」、答对一道算术验证码后提交；这里回复会直接私聊发回给本人。留言不需要审核，只有「回复」和「删除」两个动作。</p>
             </div>
           </div>
+
+          <!-- v2.1.84：加入监控的 TMDB 候选点选弹窗（一条记录只代表一部作品） -->
+          <el-dialog v-model="wantDialog" title="选择 TMDB 作品" width="640px">
+            <p class="hint">请点选一部作品，标题以 TMDB 官方名为准；一条记录只代表一部作品。</p>
+            <div v-if="wantCandidates.length" class="want-cand-grid">
+              <div v-for="(c, i) in wantCandidates" :key="c.tmdb_id + '-' + c.media_type"
+                   class="want-cand" :class="{ on: wantPicked === c }" @click="wantPicked = c">
+                <b>{{ c.title || c.name || '未命名' }}</b>
+                <small>{{ c.year || c.release_date || '—' }} · {{ c.media_type === 'movie' ? '电影' : '剧集' }} · ID {{ c.tmdb_id }}</small>
+              </div>
+            </div>
+            <div v-else class="empty">无候选</div>
+            <template #footer>
+              <el-button @click="wantDialog = false">取消</el-button>
+              <el-button type="primary" :disabled="!wantPicked" @click="confirmWantCandidate">确认加入监控</el-button>
+            </template>
+          </el-dialog>
 
           <!-- ===== c / d 板块并排：TgtoDrive 联动 + 投稿转存（窄屏自动堆叠） ===== -->
           <div class="link-modules">
@@ -7114,6 +7153,13 @@ html.dark .sc-even-strip{background:var(--yg-panel);border-color:var(--yg-line)}
 .dir-clue{display:block;margin-top:3px;color:#6b74a8;font-size:11px;word-break:break-all}
 .match-controls{display:flex;gap:10px}
 .match-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(215px,1fr));gap:12px;max-height:46vh;overflow-y:auto;margin-top:12px}
+/* v2.1.84：加入监控的 TMDB 候选点选网格 */
+.want-cand-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px;max-height:50vh;overflow-y:auto;margin-top:10px}
+.want-cand{display:flex;flex-direction:column;gap:4px;border:1px solid var(--yg-line);border-radius:10px;padding:10px 12px;cursor:pointer;background:var(--yg-surface);transition:.18s}
+.want-cand:hover{border-color:var(--yg-primary-2)}
+.want-cand.on{border-color:var(--yg-primary);box-shadow:0 0 0 2px rgba(91,91,214,.18);background:var(--yg-tone-blue-bg)}
+.want-cand b{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.want-cand small{font-size:11px;color:var(--yg-muted)}
 .match-card{display:flex;gap:10px;border:1px solid var(--yg-line);border-radius:12px;padding:10px;cursor:pointer;background:var(--yg-surface);transition:.18s}
 .match-card:hover{border-color:var(--yg-primary-2);transform:translateY(-2px)}
 .match-card.on{border-color:var(--yg-primary);box-shadow:0 0 0 2px rgba(91,91,214,.18);background:var(--yg-tone-blue-bg)}

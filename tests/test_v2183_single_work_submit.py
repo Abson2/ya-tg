@@ -70,8 +70,8 @@ def test_bulk_features_are_rejected(raw):
     assert err, raw
 
 
-def test_blank_title_passes_for_link_only_contribution():
-    # 只给光鸭链接的投稿靠 share_url 当标题，校验函数把空标题放行给调用方
+def test_blank_title_passes_validator_but_entry_rejects_link_only():
+    # 校验函数仍放行空标题（供非空标题复用），但 v2.1.84 入口已拒绝「只给链接」的投稿。
     title, err = bl.validate_single_work_title('   ')
     assert title == '' and err == ''
 
@@ -107,29 +107,44 @@ def test_bot_contribute_rejects_bulk_and_does_not_store(env):
         db.rollback()
 
 
-def test_admin_add_want_rejects_bulk(env):
+def test_admin_add_want_rejects_bulk(env, monkeypatch):
+    """v2.1.84：后台缺 tmdb_id 被模型拒绝；带 tmdb_id 时标题只认 TMDB 官方名。"""
+    from pydantic import ValidationError
+    from app import main
     from app.main import MediaRequestInput, add_media_request
     with env() as db:
-        with pytest.raises(HTTPException) as raised:
-            asyncio.run(add_media_request(MediaRequestInput(title=BULK_TITLE), db))
-        assert raised.value.status_code == 400
-        assert '一次只提交一部作品' in str(raised.value.detail)
+        with pytest.raises(ValidationError):
+            MediaRequestInput(title=BULK_TITLE)
+        for bad in (0, -1):
+            with pytest.raises(HTTPException) as raised:
+                asyncio.run(add_media_request(MediaRequestInput(tmdb_id=bad), db))
+            assert raised.value.status_code == 400
+            assert 'TMDB' in str(raised.value.detail)
+
+        monkeypatch.setattr(bl, 'resolve_official_work',
+                            lambda db, **kw: asyncio.sleep(0, result=dict(
+                                tmdb_id=342667, title='傲风（2026）',
+                                official='傲风', year='2026',
+                                media_type='tv', season=None)))
+        monkeypatch.setattr(main.tgto, 'upsert_keyword',
+                            lambda db, **kw: asyncio.sleep(0, result={'ok': False}))
+        asyncio.run(add_media_request(
+            MediaRequestInput(tmdb_id=342667, title=BULK_TITLE), db))
+        row = db.scalars(select(MediaRequest)).one()
+        assert row.tmdb_id == 342667 and row.title == '傲风（2026）'
+        assert '网盘' not in row.title and BULK_TITLE[:10] not in row.title
         db.rollback()
 
 
-def test_counterproof_old_logic_would_store_bulk(env, monkeypatch):
-    """反证：把校验退回「永远通过」，同一段文本会照旧落库。"""
-    async def no_candidates(db, query, media_type=''):
-        return []
-
-    monkeypatch.setattr(bl, 'validate_single_work_title', lambda t: (t, ''))
-    monkeypatch.setattr(bl, 'search_candidates', no_candidates)
+def test_counterproof_db_accepts_bulk_without_guard(env):
+    """反证：门禁一旦撤掉，底层 upsert 会把整段文本原样当成一部作品落库。"""
     uid = 'v2183_counterproof'
     with env() as db:
-        action, _ = asyncio.run(bl.handle_text(
-            db, '/求片 ' + BULK_TITLE, tg_user_id=uid, tg_username='tester'))
-        assert action == 'want', action
-        rows = db.scalars(select(
-            MediaRequest.id).where(MediaRequest.tg_user_id == uid)).all()
-        assert rows, '旧逻辑下整段文本确实会被当成一部作品落库'
+        row, created = bl.upsert_media_request(
+            db, tg_user_id=uid, tg_username='tester', title=BULK_TITLE)
+        db.flush()
+        assert created and row.tmdb_id is None
+        got = db.scalars(select(MediaRequest.title).where(
+            MediaRequest.tg_user_id == uid)).one()
+        assert got == BULK_TITLE, '底层确实会收整段文本，入口 TMDB 门禁不可撤'
         db.rollback()
