@@ -338,6 +338,9 @@ const scTaskViewRows = computed(() => {
   const f = scTaskStatusFilter.value
   if (f === 'pending') rows = rows.filter(r => ['planned', 'ready'].includes(r.status))
   else if (f === 'inflight') rows = rows.filter(r => ['submitted', 'accepted', 'publishing', 'building'].includes(r.status))
+  // v2.1.85：这两个视图与总览 KPI 同谓词，标记由后端按上海自然日算好，前端只筛。
+  else if (f === 'today_queue') rows = rows.filter(r => r.is_today_queue)
+  else if (f === 'stuck') rows = rows.filter(r => r.is_stuck)
   else if (f) rows = rows.filter(r => r.status === f)
   // v2.1.24（用户口径 3）：**推送进度二分档真正接进来**。
   // v2.1.23 把它写在了另一个 computed（`scFilteredTasks`）里，而「推送任务」表
@@ -378,7 +381,11 @@ function scChannelTargetLines(row) {
 //      （`include_archived=false`），点进去必然是空表；而且标签直接漏出后端枚举名。
 // 现在每个状态只出现一次：两个阶段档负责合并视图，其成员状态不再单独列；
 // 已清理（归档）不再作为筛选项（想看归档记录走「分享管理」的归档视角）。
+// v2.1.85 另加两个**视图档**（今日待推送 / 跨天卡住），它们与状态档有交集，
+// 但回答的是不同问题：今天该推什么、哪些历史在途需要人工处理。
 const SC_TASK_STATUS_ITEMS = [
+  { value: 'today_queue', label: '今日待推送（与推送队列同源）', members: [] },
+  { value: 'stuck', label: '跨天卡住（在途未清）', members: [] },
   { value: 'pending', label: '待处理（待发布 + 待推送）',
     members: ['planned', 'ready'] },
   { value: 'inflight', label: '发送中（建链 / 提交 / 领取 / 推送）',
@@ -391,9 +398,12 @@ const SC_TASK_STATUS_ITEMS = [
 ]
 const scTaskStatusOptions = computed(() => {
   const counts = scOverview.value.status_counts || {}
+  const kpi = scOverview.value.kpi || {}
   const out = []
   for (const it of SC_TASK_STATUS_ITEMS) {
-    const n = it.members.reduce((a, st) => a + Number(counts[st] || 0), 0)
+    const n = it.value === 'today_queue' ? Number(kpi.pending_list || 0)
+      : it.value === 'stuck' ? Number(kpi.stuck_pending_items || 0)
+        : it.members.reduce((a, st) => a + Number(counts[st] || 0), 0)
     // 0 条不挂入口：点了必然是空表，等于无效按钮。
     if (!n) continue
     // 单项状态的中文名一律取 `scTaskStatusLabel`（唯一权威，别在这里再抄一份）；
@@ -4027,7 +4037,7 @@ onUnmounted(() => { clearInterval(clockTimer); clearInterval(webqrTimer); clearT
       <div class="sidebar-foot">
         <div class="foot-status"><span class="dot" :class="overview.auth === 'ok' ? 'on' : 'off'"></span>{{ overview.auth === 'ok' ? '光鸭已授权' : '光鸭未授权' }}</div>
         <div class="foot-version">
-          <span>v2.1.84 · Asia/Shanghai</span>
+          <span>v2.1.85 · Asia/Shanghai</span>
           <a class="foot-gh" href="https://github.com/Abson2/ya-tg" target="_blank" rel="noopener noreferrer" title="在 GitHub 查看 Ya-TG 开源项目">GitHub</a>
         </div>
       </div>
@@ -5281,7 +5291,7 @@ onUnmounted(() => { clearInterval(clockTimer); clearInterval(webqrTimer); clearT
                 <div class="sc-dash">
                   <!-- 六 KPI 卡：全部来自 /sc/overview kpi 真实聚合；点击跳转筛选 -->
                   <div class="sc-kpi-grid sc-kpi-six">
-                    <button class="sc-kpi sc-kpi-blue" @click="scFilterQueue('pending')">
+                    <button class="sc-kpi sc-kpi-blue" @click="scFilterQueue('today_queue')">
                       <span class="sc-kpi-ico">➤</span><span class="sc-kpi-body"><small>待推送清单</small><b>{{ scOverview.kpi?.pending_list || 0 }}</b></span></button>
                     <button class="sc-kpi sc-kpi-green" @click="scFilterQueue('published')">
                       <span class="sc-kpi-ico">▤</span><span class="sc-kpi-body"><small>今日已推送</small><b>{{ scOverview.kpi?.today_published || 0 }}</b></span></button>

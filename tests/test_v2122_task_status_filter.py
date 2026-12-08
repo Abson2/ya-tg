@@ -14,7 +14,9 @@
   ① 每个状态只出现一次（阶段档成员不再单独列）；
   ② 全中文，`cleaned` 有中文兜底且不作为筛选项；
   ③ 0 条的项不挂入口（避免又一个"点了空表"的无效按钮）；
-  ④ KPI 仍然能用 `pending` / `published` / `failed` 跳转筛选。
+  ④ KPI 仍然能用 `today_queue` / `published` / `failed` 跳转筛选。
+     v2.1.85：「待推送清单」改跳今日在途视图（`today_queue`），与推送队列同谓词；
+     旧的 `pending` 阶段档仍保留在下拉里，但不再由该 KPI 触发。
 """
 import re
 from pathlib import Path
@@ -73,10 +75,12 @@ def test_empty_counts_are_not_offered():
 
 
 def test_kpi_phase_values_still_resolve():
-    """KPI 点「待提交」传的是 pending，必须仍是可选项，否则下拉会显示裸值。"""
+    """KPI 点「待推送清单」传 today_queue，必须仍是可选项，否则下拉会显示裸值。"""
     assert "'pending'" in _items_block()
     assert "'inflight'" in _items_block()
-    assert APP_VUE.count("scFilterQueue('pending')") == 1
+    assert "'today_queue'" in _items_block()
+    assert "'stuck'" in _items_block()
+    assert APP_VUE.count("scFilterQueue('today_queue')") == 1
     assert "scFilterQueue('published')" in APP_VUE
     assert "scFilterQueue('failed')" in APP_VUE
 

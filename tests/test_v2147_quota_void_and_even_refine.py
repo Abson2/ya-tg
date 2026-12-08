@@ -17,7 +17,8 @@
 
 本文件锁五件事：
   ① 作废（取消 / 清理 / 无效）不计入任何额度，**且**额度门禁本身仍然有效（反证）；
-  ② `skipped` 故意不算作废（无法确认是否真投递过，宁可占额度）；
+  ② `skipped` 不属于「作废」（去重判定里仍算已处理，防重复投递），但自 v2.1.85
+     起不再占额度——见 `tests/test_v2185_quota_skip_and_counts.py`；
   ③ 名额按「部」计数：双渠道下配额 2 部＝2 部作品＝4 条任务（实跑与预测同口径）；
   ④ 名额夹到库存以内，削下来的按剩余余量回流，总额绝不突破发布规则给的上限；
   ⑤ 页面能看到「生成时库存 → 现在库存」的差额（排期后又入库）。
@@ -129,8 +130,8 @@ def _this_hour():
 # ===========================================================================
 def test_void_statuses_are_exactly_the_voided_ones():
     assert sc2.VOID_TASK_STATUSES == frozenset({"cancelled", "cleaned", "invalid"})
-    # 口径说明：skipped（已跳过投递）故意不算作废 —— 它可能是「孤儿在途任务归档，
-    # 无法确认到底发没发」，宁可让它继续占额度，也不凭猜疑多放一个名额。
+    # 口径说明：skipped 不进 VOID_TASK_STATUSES —— 去重判定里它仍算「已处理过」，
+    # 否则被顶掉/跳过的作品会回到池子重复投递；额度排除走 QUOTA_VOID_TASK_STATUSES。
     assert "skipped" not in sc2.VOID_TASK_STATUSES
     # 失败任务仍然算（它真的尝试投递过），不在排除名单里
     assert "failed" not in sc2.VOID_TASK_STATUSES
@@ -383,8 +384,8 @@ def test_frontend_shows_drift_hint():
 
 def test_version_is_current_everywhere():
     """版本锁（v2.1.47 建立，此后每版随发版一起推进）。"""
-    assert 'version="2.1.84"' in (ROOT / "backend/app/main.py").read_text(encoding="utf-8")
-    assert "v2.1.84 · Asia/Shanghai" in APP_VUE
+    assert 'version="2.1.85"' in (ROOT / "backend/app/main.py").read_text(encoding="utf-8")
+    assert "v2.1.85 · Asia/Shanghai" in APP_VUE
     assert json.loads((ROOT / "frontend/package.json").read_text(
-        encoding="utf-8"))["version"] == "2.1.84"
-    assert "当前版本：v2.1.84" in (ROOT / "README.md").read_text(encoding="utf-8")
+        encoding="utf-8"))["version"] == "2.1.85"
+    assert "当前版本：v2.1.85" in (ROOT / "README.md").read_text(encoding="utf-8")

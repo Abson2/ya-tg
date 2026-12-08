@@ -180,6 +180,14 @@ INVALID_LINK_STATES = frozenset({CLEANED_LINK_STATE, INVALID_TASK_STATUS, "inact
 #   ② 孤儿在途任务归档（进程中断，无法确认到底发没发）。
 # 第 ② 种有真的发出去的可能，宁可让它继续占额度，也不凭猜疑多放一个名额。
 VOID_TASK_STATUSES = frozenset({CLEANED_TASK_STATUS, INVALID_TASK_STATUS, "cancelled"})
+
+# v2.1.85（用户口径 2026-12-08）：**跳过任务不占额度**。
+# 线上实测：当天 500 条新建任务里 486 条是 `skipped`（390 条已 sent 去重、
+# 96 条被同作品同渠道成功任务顶掉），只有 14 条真推送；旧口径把 skipped 算进
+# 「已用额度」，于是 14+486=500 正好触顶，排期误报「今日达到推送上限」。
+# 这里单独给**额度统计**加排除集合，不动 `VOID_TASK_STATUSES`——后者还用于
+# 去重/名额判定，skipped 在那里必须继续算「这条作品已处理过」，否则会重复投递。
+QUOTA_VOID_TASK_STATUSES = VOID_TASK_STATUSES | {"skipped"}
 # 计入「推送趋势」失败线的状态（v2.1.19）。
 # 只算真正的失败：failed（重试中的临时失败也算失败尝试）+ invalid（判为无效推送）。
 # 在途（ACTIVE_TASK_STATUS）、cancelled（用户主动取消）、cleaned（已归档）都**不是**
@@ -2380,7 +2388,7 @@ def _category_today_count(db: Session, category_key: str) -> int:
         select(func.count(SCPublishTask.id))
         .join(SCPushListItem, SCPublishTask.list_item_id == SCPushListItem.id)
         .where(SCPushListItem.category_key == category_key,
-               SCPublishTask.status.notin_(VOID_TASK_STATUSES),
+               SCPublishTask.status.notin_(QUOTA_VOID_TASK_STATUSES),
                SCPublishTask.created_at >= day_start,
                SCPublishTask.created_at < day_end)
     ) or 0)
@@ -2400,7 +2408,7 @@ def _category_today_counts(db: Session) -> dict[str, int]:
     rows = db.execute(
         select(SCPushListItem.category_key, func.count(SCPublishTask.id))
         .join(SCPushListItem, SCPublishTask.list_item_id == SCPushListItem.id)
-        .where(SCPublishTask.status.notin_(VOID_TASK_STATUSES),
+        .where(SCPublishTask.status.notin_(QUOTA_VOID_TASK_STATUSES),
                SCPublishTask.created_at >= day_start,
                SCPublishTask.created_at < day_end)
         .group_by(SCPushListItem.category_key)
@@ -2444,7 +2452,7 @@ def _cycle_quota_gate(db: Session, cycle: dict[str, Any]) -> tuple[bool, str]:
                                ).astimezone(timezone.utc)
         end = start + timedelta(days=1)
         used = db.scalar(select(func.count(SCPublishTask.id)).where(
-            SCPublishTask.status.notin_(VOID_TASK_STATUSES),
+            SCPublishTask.status.notin_(QUOTA_VOID_TASK_STATUSES),
             SCPublishTask.created_at >= start, SCPublishTask.created_at < end)) or 0
         if int(used) >= cap:
             return True, f"{kind}_quota"
@@ -2484,7 +2492,8 @@ def _cycle_quota_gate(db: Session, cycle: dict[str, Any]) -> tuple[bool, str]:
 #     / `cat_works`），`_category_hour_counts` 也改 `count(distinct work_key)`。
 #   · **余量不空转**：名额先夹到该分类「这一小时真能排的部数」，削下来的按剩余
 #     余量回流给还有货的分类（`_fit_quota_to_backlog`），总额仍是发布规则给的上限。
-#   · **作废不占额度**：取消 / 清理 / 无效的推送任务不计入任何额度（`VOID_TASK_STATUSES`）。
+#   · **作废 / 跳过不占额度**：取消 / 清理 / 无效 / 跳过的推送任务不计入任何额度
+#     （`QUOTA_VOID_TASK_STATUSES`，v2.1.85 起 skipped 也进来）。
 #   方案里另存 `backlog_snapshot`（生成时库存），页面据此提示「排期后又入库了」。
 # ---------------------------------------------------------------------------
 EVEN_PLAN_KEY = "even_plan"
@@ -2827,7 +2836,7 @@ def _category_hour_counts(db: Session, hour_start: datetime) -> dict[str, int]:
         select(SCPushListItem.category_key,
                func.count(distinct(SCPublishTask.work_key)))
         .join(SCPushListItem, SCPublishTask.list_item_id == SCPushListItem.id)
-        .where(SCPublishTask.status.notin_(VOID_TASK_STATUSES),
+        .where(SCPublishTask.status.notin_(QUOTA_VOID_TASK_STATUSES),
                SCPublishTask.created_at >= start, SCPublishTask.created_at < end)
         .group_by(SCPushListItem.category_key)
     ).all()
@@ -3063,7 +3072,7 @@ def build_even_plan(db: Session) -> dict[str, Any]:
                              tzinfo=shanghai_tz()).astimezone(timezone.utc)
         day_end = day_start + timedelta(days=1)
         used_tasks = int(db.scalar(select(func.count(SCPublishTask.id)).where(
-            SCPublishTask.status.notin_(VOID_TASK_STATUSES),
+            SCPublishTask.status.notin_(QUOTA_VOID_TASK_STATUSES),
             SCPublishTask.created_at >= day_start,
             SCPublishTask.created_at < day_end)) or 0)
         if (day_cap - used_tasks) // channels_n <= 0:
@@ -6690,6 +6699,27 @@ def api_forecast(db: Session = Depends(get_db)):
     return forecast_schedule(db)
 
 
+def _queue_day_bounds() -> tuple[str, datetime, datetime]:
+    """返回（上海自然日 key, 当日 UTC 起点, 次日 UTC 起点）。
+
+    v2.1.85：总览「待推送清单」与「推送队列」必须同谓词。两边都用
+    `coalesce(scheduled_at, created_at)` 判上海自然日，且都只数
+    `ACTIVE_TASK_STATUS`；跨天的在途行另算「卡住待处理」，不再混进清单。
+    """
+    now_sh = datetime.now(shanghai_tz())
+    day_key = now_sh.strftime("%Y-%m-%d")
+    day_start = datetime(now_sh.year, now_sh.month, now_sh.day,
+                         tzinfo=shanghai_tz()).astimezone(timezone.utc)
+    return day_key, day_start, day_start + timedelta(days=1)
+
+
+def _task_day_key(value: Any) -> str:
+    """把任务时间列统一成页面展示用的上海日期 key，前后端口径同一处。"""
+    if isinstance(value, datetime):
+        return _display_time(value)[:10]
+    return str(value or "")[:10]
+
+
 @router.get("/overview")
 def api_overview(db: Session = Depends(get_db), period: str = "day"):
     """发布总览仪表盘数据。
@@ -6792,18 +6822,31 @@ def api_overview(db: Session = Depends(get_db), period: str = "day"):
                        "max_per_minute": int(base.max_per_minute or 0) if base else 0})
     active_version = _active_version(db)
     # v2.0.5 设计稿总览：趋势 / 分类占比 / 热门作品 / 三视图（全部真实聚合）
-    now_sh = datetime.now(shanghai_tz())
-    day_start_utc = datetime(now_sh.year, now_sh.month, now_sh.day, tzinfo=shanghai_tz()).astimezone(timezone.utc)
-    day_end_utc = day_start_utc + timedelta(days=1)
+    _, day_start_utc, day_end_utc = _queue_day_bounds()
     today_published = db.scalar(select(func.count(SCPublishTask.id)).where(
         SCPublishTask.status == "published",
         SCPublishTask.published_at >= day_start_utc,
         SCPublishTask.published_at < day_end_utc)) or 0
+    # v2.1.85：待推送清单 = 今日在途任务（与推送队列同一集合、同一时间谓词），
+    # 跨天仍在途的另算「卡住待处理」，按作品去重给出可读数量。
+    queue_clock = func.coalesce(SCPublishTask.scheduled_at, SCPublishTask.created_at)
+    pending_queue_rows = db.scalar(select(func.count(SCPublishTask.id)).where(
+        SCPublishTask.status.in_(ACTIVE_TASK_STATUS),
+        queue_clock >= day_start_utc,
+        queue_clock < day_end_utc)) or 0
+    stuck_where = (SCPublishTask.status.in_(ACTIVE_TASK_STATUS),
+                   queue_clock < day_start_utc)
+    stuck_queue_rows = db.scalar(select(func.count(SCPublishTask.id)).where(
+        *stuck_where)) or 0
+    stuck_queue_works = db.scalar(select(func.count(func.distinct(SCPublishTask.work_key))).where(
+        *stuck_where)) or 0
     total_terminal = status_counts.get("published", 0) + status_counts.get("failed", 0)
     success_rate = round(published_total * 100 / total_terminal, 1) if total_terminal else 0.0
     enriched_kpi = dict(kpi)
     enriched_kpi.update({
-        "pending_list": push_list_counts["pending_first"] + push_list_counts["pending_update"],
+        "pending_list": int(pending_queue_rows),
+        "stuck_pending": int(stuck_queue_works),
+        "stuck_pending_items": int(stuck_queue_rows),
         "today_published": today_published,
         "auto_delivered": status_counts.get("published", 0),
         "success_rate": success_rate,
@@ -7592,7 +7635,17 @@ def _new_release_state(*, release_date: str, last_air_date: str,
 def api_tasks(status: str = "", limit: int = 200,
               include_archived: bool = False, db: Session = Depends(get_db)):
     q = select(SCPublishTask)
-    if status:
+    day_key, day_start_utc, day_end_utc = _queue_day_bounds()
+    queue_clock = func.coalesce(SCPublishTask.scheduled_at, SCPublishTask.created_at)
+    if status == "today_queue":
+        # v2.1.85：与总览「待推送清单」同一谓词（今日 + 在途）。
+        q = q.where(SCPublishTask.status.in_(ACTIVE_TASK_STATUS),
+                    queue_clock >= day_start_utc, queue_clock < day_end_utc)
+    elif status == "stuck":
+        # 跨天仍在途：不是「今天该推」，而是需要人工清理/重试的卡住行。
+        q = q.where(SCPublishTask.status.in_(ACTIVE_TASK_STATUS),
+                    queue_clock < day_start_utc)
+    elif status:
         q = q.where(SCPublishTask.status == status)
     if not include_archived:
         # v2.1.2：已归档（清理）的任务默认不出现在列表里，可用 include_archived=true 查回。
@@ -7636,6 +7689,12 @@ def api_tasks(status: str = "", limit: int = 200,
         row["link_label"] = "已建链" if str(row.get("link_state") or "") == "active" else "待建链"
         # 中性引用名（页面不出现后端字段名）
         row["ref"] = key
+        # v2.1.85：前端筛选直接使用后端下发的同谓词标记，不再自己猜时区/字段名。
+        clock_key = _task_day_key(row.get("scheduled_at") or row.get("created_at"))
+        row["is_today_queue"] = (clock_key == day_key
+                                 and str(row.get("status") or "") in ACTIVE_TASK_STATUS)
+        row["is_stuck"] = (bool(clock_key) and clock_key < day_key
+                           and str(row.get("status") or "") in ACTIVE_TASK_STATUS)
     return {"items": items}
 
 
