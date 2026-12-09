@@ -181,6 +181,15 @@ INVALID_LINK_STATES = frozenset({CLEANED_LINK_STATE, INVALID_TASK_STATUS, "inact
 # 第 ② 种有真的发出去的可能，宁可让它继续占额度，也不凭猜疑多放一个名额。
 VOID_TASK_STATUSES = frozenset({CLEANED_TASK_STATUS, INVALID_TASK_STATUS, "cancelled"})
 
+# v2.1.86（死循环治本）：对推送名额判定**零贡献**的终态任务状态。
+# `skipped`（已跳过投递）/ `cancelled` / `cleaned` 既不在 ACTIVE_TASK_STATUS、
+# 也不是 published 有效链接、又没有 invalid 那样的退避语义——`_SlotIndex.state()`
+# 遍历它们只往 statuses 里塞字符串，不影响四态结论。但线上死循环一天能刷 3 万条
+# skipped，`_SlotIndex._build()` 的 outerjoin 若把它们全量实体化，每 5 秒就要加载
+# 8 万+ 行 → 61% CPU、单飞锁卡死。在 join 层排除它们（保留 invalid：它有 cooling
+# 语义），判定结论逐字不变，索引规模骤降。
+LOW_SIGNAL_TASK_STATUSES = frozenset({"skipped", "cancelled", CLEANED_TASK_STATUS})
+
 # v2.1.85（用户口径 2026-12-08）：**跳过任务不占额度**。
 # 线上实测：当天 500 条新建任务里 486 条是 `skipped`（390 条已 sent 去重、
 # 96 条被同作品同渠道成功任务顶掉），只有 14 条真推送；旧口径把 skipped 算进
@@ -1165,6 +1174,47 @@ def _existing_work_share_url(db: Session, work_key: str,
         if candidate:
             return candidate
     return ""
+
+
+def _work_has_invalid_share_evidence(db: Session, work_key: str, *,
+                                     exclude_task_id: int = 0) -> bool:
+    """该作品是否有「v2 明确判定链接失效」的证据（v2.1.86，死循环治本）。
+
+    dispatch 的「已 sent 永不重发」判据（v2.1.6 泰迪熊2防双推红线）此前只看旧表
+    `push_queue.status == 'sent'`。但 v2.1.80 起链接失效只改 v2 任务的 link_state、
+    从不回写旧队列行——于是失效回池的作品：plan 侧 `_SlotIndex` 判 `SLOT_INVALID`
+    → revive 建新 planned 任务，dispatch 侧却仍认旧队列 sent → skip。skipped 不在
+    `ACTIVE_TASK_STATUS`、不占名额，下一轮 `_SlotIndex` 又判 SLOT_INVALID → 再 revive，
+    形成每 5 秒一条的空转死循环（真机 12-08/12-09 各刷 2.6 万 / 3.1 万条 skipped，
+    `_SlotIndex` 每轮全表实体化拖到 61% CPU，最终卡死单飞锁）。
+
+    修法：旧队列行 sent 只有在「**有 v2 任务明确判失效、且已无有效链接**」时才放行
+    重建重推。必须是「有失效证据」而非「无有效链接」——老库作品（如泰迪熊2）从未
+    建过 v2 链接、只有一条旧系统 sent 行，没有任何失效证据，必须照旧 skip（否则
+    泰迪熊2双推红线破）。这与 `_SlotIndex` 的 `link_ok` 判定同源：都只看
+    `INVALID_LINK_STATES` 的 v2 任务，判据一致才不会 plan 放、dispatch 拦。
+
+    `exclude_task_id` 用于 submit 阶段：当前任务此刻已写好新链接，排除它自己才不会
+    把「本次刚建的链接」当成有效链接、误以为没有失效证据而 skip（那会漏推）。
+    """
+    wk = str(work_key or "").strip()
+    if not wk:
+        return False
+    try:
+        # 先确认没有「仍有效」的链接：若失效作品里混着一条有效链接，名额仍被占
+        # （_SlotIndex 判 SLOT_VALID），不该重推。
+        if _existing_work_share_url(db, wk, exclude_task_id=int(exclude_task_id or 0)):
+            return False
+        stmt = select(SCPublishTask.id).where(
+            SCPublishTask.work_key == wk,
+            SCPublishTask.status == "published",
+            SCPublishTask.link_state.in_(INVALID_LINK_STATES),
+        )
+        if exclude_task_id:
+            stmt = stmt.where(SCPublishTask.id != int(exclude_task_id))
+        return db.scalar(stmt.limit(1)) is not None
+    except Exception:
+        return False
 
 
 def _share_url_marked_invalid(db: Session, url: str) -> bool:
@@ -3430,9 +3480,16 @@ class _SlotIndex:
         self.legacy_pairs = (
             legacy_pairs if legacy_pairs is not None
             else _valid_legacy_push_pairs(db))
+        # v2.1.86：join 层排除零贡献终态任务（skipped/cancelled/cleaned）。
+        # 判定结论与全量加载完全一致（这些状态不参与四态里的任何一条），
+        # 但避免死循环堆积的 8 万+ skipped 每 5 秒被全表实体化拖垮 CPU。
         rows = db.execute(
             select(SCPushListItem, SCPublishTask)
-            .outerjoin(SCPublishTask, SCPublishTask.list_item_id == SCPushListItem.id)
+            .outerjoin(
+                SCPublishTask,
+                and_(SCPublishTask.list_item_id == SCPushListItem.id,
+                     SCPublishTask.status.notin_(LOW_SIGNAL_TASK_STATUSES)),
+            )
             .where(SCPushListItem.source_kind == "first")
         ).all()
         self._items: dict[tuple[str, str], dict[int, SCPushListItem]] = {}
@@ -5438,7 +5495,17 @@ async def dispatch_ready_tasks(db: Session, limit: int = 20) -> dict[str, int]:
         # 「已 sent 永不重发」天然不会拦住手动动作。**不在这里给 force 开例外**：
         # 一旦开了，任何卡在 planned 的 force 任务都会在下一次 run_cycle 把已发出的
         # 消息再推一遍（真机泰迪熊2 双推就是这个形状）。
-        if existing_q is not None and str(existing_q.status or "") == "sent":
+        # v2.1.86 死循环治本：旧队列行 sent 只有在「有 v2 明确失效证据」时
+        # 才放行重建（v2.1.80 回池口径）；老库无 v2 链接的照旧 skip（泰迪熊2双推红线）。
+        # 否则 plan 侧 revive、dispatch 侧 skip 反复空转。
+        # exclude 当前任务：此刻它还是 planned 空链，排除只为口径与 submit 处一致。
+        sent_but_revived = (
+            existing_q is not None
+            and str(existing_q.status or "") == "sent"
+            and _work_has_invalid_share_evidence(
+                db, str(task.work_key or ""), exclude_task_id=int(task.id or 0)))
+        if (existing_q is not None and str(existing_q.status or "") == "sent"
+                and not sent_but_revived):
             task.status = "skipped"
             task.error = "该资源在此渠道已推送过，跳过重复投递"
             db.add(SCPublishExecution(task_id=task.id, stage="submit", status="skipped",
@@ -5448,6 +5515,17 @@ async def dispatch_ready_tasks(db: Session, limit: int = 20) -> dict[str, int]:
             db.commit()
             stats["skipped"] += 1
             continue
+        if sent_but_revived:
+            # 失效回池重推：旧队列行仍标 sent，必须复用/重置它（下面 submit 阶段
+            # 的幂等检查同样放行），否则 publisher 的整剧去重会把它当已发。这里只
+            # 记一条留痕，不改变任务状态，让它继续走建链→submit。
+            db.add(SCPublishExecution(
+                task_id=task.id, stage="submit", status="success",
+                started_at=utcnow(), finished_at=utcnow(),
+                response_json=_jdump({"reason": "revived_invalid_link",
+                                      "queue_id": existing_q.id})))
+            db.commit()
+            stats["reused"] = int(stats.get("reused", 0)) + 1
         # v2.1.16：有仍有效的分享链接就**复用**，不再重建。
         #
         # 旧实现每次 dispatch 都调 create_share_parsed：重试一次就在网盘里多一条
@@ -5596,9 +5674,14 @@ async def dispatch_ready_tasks(db: Session, limit: int = 20) -> dict[str, int]:
         if not q:
             q = QueueItem(resource_id=rep.id, channel_id=channel.id)
             db.add(q)
-        elif str(q.status or "") == "sent":
+        elif (str(q.status or "") == "sent"
+              and not _work_has_invalid_share_evidence(
+                  db, str(task.work_key or ""), exclude_task_id=int(task.id or 0))):
             # 并发兜底：建分享这段时间里另一轮已把同一行投递出去。
             # 同样按「已 sent = 永不重发」处理，绝不重置回 pending。
+            # v2.1.86：只有「无 v2 失效证据」才算真并发双推（泰迪熊2红线）。
+            # 失效回池重推时，本任务刚建的新链要 exclude 自己；确属失效证据 → 放行，
+            # 落到下面 q.status="pending" 复用重置，真正重新投递。
             task.status = "skipped"
             task.error = "该资源在此渠道已推送过，跳过重复投递"
             db.add(SCPublishExecution(task_id=task.id, stage="submit", status="skipped",

@@ -6,6 +6,66 @@
 
 > 文档分工：`README.md` 只讲功能、部署与使用；逐版本的变更与修复细节统一写在这里，不写进 README。
 
+## v2.1.86 (2026-12-09)
+
+> 本版治**失效回池作品每 5 秒 revive→skip 空转死循环**（2026-12-09 线上事故：
+> 全天 31096 条 skipped、0 发布，全卡在仙逆 / 大主宰两部，CPU 61% 单飞锁卡死）。
+> 不物理删除任何数据：skipped 本就是归档终态，4 条假可推清单项由新代码走重推闭环自愈。
+
+### 一、线上根因（2026-12-09 容器内只读实测）
+- 今日 `sc_publish_tasks` 31096 条 100% 是 `skipped`（error 全为
+  「该资源在此渠道已推送过，跳过重复投递」），0 条 `published`；
+  集中在 4 条 11-28 老清单项：仙逆 869/870、大主宰 855/856（各 ~7774 条跳过）。
+- 两部作品的 first 来源 `published` 任务 link_state 全是 `cleaned` / `inactive`
+  （v2.1.80 链接失效检测 / B 库删除事件标的）。
+- 根因是两条口径打架：
+  - plan 侧 `_SlotIndex.state()` 见 `published + link ∈ INVALID_LINK_STATES` → 无有效链接 →
+    `SLOT_INVALID` → `first_dedup_plan` 返回 `revive` → 复活旧清单项建新 `planned` 任务；
+  - dispatch 侧 `already_sent`（v2.1.6 泰迪熊2双推防线）只看旧表 `push_queue.status == 'sent'`，
+    而链接失效只改 v2 任务 link_state、**从不回写旧队列行** → 仍判已投递 → skip；
+  - `skipped` 不在 `ACTIVE_TASK_STATUS`、不占名额 → 下一轮 `_SlotIndex` 又判 SLOT_INVALID →
+    再 revive → 每 5 秒一条，无限空转。
+- 雪上加霜：`_SlotIndex._build()` 的 outerjoin 把全部 first 清单项的任务（含累计 8 万+
+  条 skipped）一次性实体化，每 5 秒加载一遍 → uvicorn 进程 CPU 61%、`_job_share_center`
+  持续 `maximum number of running instances reached`，整轮调度饿死。
+- 说明：v2.1.85 的「skipped 不占额度」已生效，本次不是额度问题——是作品根本没被真正投递。
+
+### 二、死循环治本（三处，判据同源）
+1. 新增 `_work_has_invalid_share_evidence()`：判「失效回池」必须有**v2 明确判失效的证据**
+   （published 任务 link_state ∈ INVALID_LINK_STATES 且无有效链接），判据与 `_SlotIndex`
+   的 `link_ok` 逐字同源。老库作品（如泰迪熊2）从未建过 v2 链接、只有旧系统 sent 行 →
+   无失效证据 → 照旧 skip，防双推红线不破。
+2. `dispatch_ready_tasks` 两处 `already_sent`（建链前 + submit 并发兜底）叠加新判据：
+   有失效证据才放行重建重推；submit 处 `exclude_task_id` 排除当前任务刚建的新链，
+   避免把自己误认成「另一轮已投递」而漏推。放行时写一条
+   `revived_invalid_link` 执行留痕。
+3. `_SlotIndex._build()` 在 join 层排除零贡献终态 `LOW_SIGNAL_TASK_STATUSES`
+   = {skipped, cancelled, cleaned}（保留 invalid：它有 cooling 退避语义）。判定结论
+   逐字不变，索引规模骤降，CPU 卡死根治。`skipped` 堆积再多也不再进索引。
+
+### 三、存量数据处置（不物理删）
+- 5.8 万条 `skipped`：本身已是归档终态，模型无独立归档字段；新代码在索引 join 层已过滤，
+  不影响性能与判定。按「清理一律归档不物理删」红线**保留原样**，不物理删除。
+- 4 条假可推清单项：新代码会走「失效回池 → 重建链接 → 重推」闭环自愈，一旦发布成功
+  （link_state 回 active）闭环自然终止；手动归档反而会阻止自愈，故不动。
+
+### 四、验证
+- 新增 `tests/test_v2186_revive_skip_loop.py` 13 项：失效证据判据逐态、反证（老库无 v2
+  链接不算失效）、混合有效链接不重推、submit 排除自己、源码级锁两处判据、零贡献过滤
+  与在途任务不被误伤。
+- 相关回归（防双推 / force 链接三态 / 名额回收）65 passed；全量 pytest
+  **2705 passed, 14 warnings**（v2.1.85 为 2691，本版 +14）；前端 `npm run build` 通过。
+- 反证：旧口径「只看 push_queue sent」会把失效回池误判成 skip（3 万条 skipped 的来源），
+  新判据必须叠加失效证据才放行，泰迪熊2双推场景仍 skip。
+
+### 五、部署与回滚
+- 升级：`IMAGE_TAG=v2.1.86` 重建容器。
+- 升级后观察：share_center 不再每 5 秒刷 skipped；仙逆 / 大主宰重新建链重推一次后停止；
+  CPU 从 61% 回落，bot_poll / 镜像 / 改名等定时任务不再饿死；容器日志不再刷
+  `maximum number of running instances reached`。
+- 回滚：`IMAGE_TAG=v2.1.85`（回滚后死循环会复现，仅作兜底）。
+- 无需数据迁移；无需人工清理存量 skipped。
+
 ## v2.1.85 (2026-12-08)
 
 > 本版修分享中心计数口径：**跳过投递不占额度**；「待推送清单」与「推送队列」同一谓词，
