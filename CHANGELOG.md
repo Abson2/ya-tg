@@ -6,6 +6,44 @@
 
 > 文档分工：`README.md` 只讲功能、部署与使用；逐版本的变更与修复细节统一写在这里，不写进 README。
 
+## v2.1.88 (2026-12-12)
+
+> 本版治**刷新/进页面要很久才出数据**（2026-12-12 线上首屏实测）。前端首屏逻辑
+> 已在 v2.1.59/60 做过渐进赋值 + 关键接口优先 + idle 补，本次瓶颈全在后端两个聚合接口。
+
+### 一、线上实测（2026-12-12 容器内 handler 逐项计时）
+- 首屏 8 个 GET：`overview` 46ms、`scan-task` 3ms、`resources` 5ms、
+  `library/series` **1588ms**、`review` 3ms、`queue` 6ms、templates <1ms —— 只有 library/series 重。
+- 分享中心 `api_overview` **3649ms**：分段为 `ensure_defaults` 535ms、
+  `_aggregate_trend` **2649ms**、`_aggregate_share_stats` 37ms、其余 <70ms。
+
+### 二、两处根因与修法（同源病根：全表实体化后在 Python 里过滤）
+1. **library/series**（`main.py`）：v2 分享角标预加载 `select(SCPublishTask)` 全表拉回，
+   真机 108469 行中 106240 行 skipped（12-09 死循环产物）对「已建链/已推送」判定零贡献。
+   修法：把同一判据（有 active 链接 OR published）下推到 SQL WHERE，108469 → 2001 行；
+   Python 二次判据原样保留。**实测数据源 541ms → 62ms**。
+2. **`_aggregate_trend`**（`share_center_v2.py`）：`select(SCPublishTask)` 全表实体化再逐行看
+   status，而趋势只要 published/failed 两态 + 4 个时间列（返回体才 1.4 KB）。
+   修法：status 过滤 + 4 列投影下推到 SQL，不再建 ORM 实体；分桶口径（时区 / day 视窗 /
+   moment 三字段 fallback）逐字不变。**实测数据源 3228ms → 48ms**（108545 → 1685 行）。
+
+### 三、口径不变
+- 两处都保留原 Python 判据作二次确认（防脏值），结果逐字一致，不编造、不漏算。
+- `ensure_defaults`（535ms）是幂等初始化、有写库副作用、调度 job 也依赖，本版不动。
+- 前端未改：v2.1.59/60 的渐进赋值/立即放行/关键接口优先已到位，慢的是后端聚合本身。
+
+### 四、验证
+- 新增 `tests/test_v2188_first_paint.py` 3 项 + `tests/test_v2188_trend_perf.py` 2 项：
+  有效任务不被 SQL 过滤误伤、海量 skipped 不污染角标、趋势只算两态、源码级锁过滤下推。
+- 相关回归（资源库角标/分类、趋势时区、分享中心总览）68 + 43 passed；
+- 全量 pytest **2719 passed, 14 warnings**（v2.1.87 为 2714，本版 +5）；前端 `npm run build` 通过。
+  14 warnings 为既有 AsyncMock 警告，与本版无关。
+
+### 五、部署与回滚
+- 升级：`IMAGE_TAG=v2.1.88` 重建容器。回滚 `IMAGE_TAG=v2.1.87`。
+- 升级后验证：刷新/登录进页面作品墙与分享中心概览明显变快；角标（已分享/已推送）与趋势曲线
+  数值与升级前一致（口径不变）；无需数据迁移。
+
 ## v2.1.87 (2026-12-12)
 
 > 本版修**纯数字片名（《12 12 12》）英文名永远为空、B 库文件名留中文**的问题

@@ -21,7 +21,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
@@ -1392,7 +1392,7 @@ async def lifespan(app: FastAPI):
         logger.warning("[bot] 退出时轮询状态落库失败（不影响停止）：%s", exc)
 
 
-app = FastAPI(title="Ya-TG", version="2.1.87", lifespan=lifespan)
+app = FastAPI(title="Ya-TG", version="2.1.88", lifespan=lifespan)
 ADMIN = [Depends(check_admin)]
 # 分享中心 v2：所有端点走后台会话鉴权；前端只做管理入口。
 app.include_router(share_center_v2.router, prefix="/api/sc", dependencies=ADMIN)
@@ -1403,7 +1403,7 @@ app.include_router(tg_stats_api.router, prefix="/api/sc", dependencies=ADMIN)
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "timezone": "Asia/Shanghai", "version": "2.1.87", "app": "Ya-TG"}
+    return {"ok": True, "timezone": "Asia/Shanghai", "version": "2.1.88", "app": "Ya-TG"}
 
 
 @app.exception_handler(PoolTimeoutError)
@@ -5338,8 +5338,16 @@ def library_series(q: str = "", media_type: str = "", finish: str = "",
         v2_url_by_key: dict[str, str] = {}
         # v2.1.59：只投影四列（work_key / share_url / link_state / status），
         # 不再全实体化 SCPublishTask（真机 1585 行）。
+        # v2.1.88（首屏 1.6 秒根因）：把过滤下推到 SQL——真机 sc_publish_tasks 共
+        # 108469 行，其中 106240 行 skipped（12-09 死循环产物），对「已建链/已推送」
+        # 判定零贡献；原实现全表拉回 Python 再逐行 if，白耗 412ms。这里按下方判据的
+        # 同一条件在 WHERE 过滤，只取「有 active 链接」或「已 published」的行
+        # （真机 108469 → 2001）。下方 Python 判据原样保留作二次确认，语义逐字不变。
+        _has_active_url = and_(_SPT.share_url.isnot(None), _SPT.share_url != "",
+                               _SPT.link_state == "active")
         for t in db.execute(select(
-                _SPT.work_key, _SPT.share_url, _SPT.link_state, _SPT.status)):
+                _SPT.work_key, _SPT.share_url, _SPT.link_state, _SPT.status)
+                .where(or_(_has_active_url, _SPT.status == "published"))):
             wk = str(t.work_key or "")
             if not wk:
                 continue

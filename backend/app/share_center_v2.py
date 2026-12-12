@@ -6324,17 +6324,25 @@ def _aggregate_trend(db: Session, period: str = "day") -> dict[str, Any]:
     else:
         last_label = ""
 
-    for t in db.scalars(select(SCPublishTask)).all():
-        status = str(t.status or "")
+    # v2.1.88（首屏 3 秒根因）：此前 `select(SCPublishTask)` 把 sc_publish_tasks
+    # 全表 10.8 万行实体化，再在 Python 里逐行看 status 要不要——而趋势只要
+    # published / failed 两个状态、且只用 4 个时间列，返回体才 1.4 KB。真机实测
+    # 本函数独占 2649ms。现在把 status 过滤 + 投影下推到 SQL（10.8 万 → 约 2 千行），
+    # 且不再建 ORM 实体（对齐 v2.1.59/v2.1.86 的投影红线）。时间分桶逻辑逐字不变。
+    _trend_statuses = {"published"} | set(TREND_FAILED_STATUSES)
+    for t in db.execute(select(
+            SCPublishTask.status, SCPublishTask.published_at,
+            SCPublishTask.updated_at, SCPublishTask.created_at)
+            .where(SCPublishTask.status.in_(sorted(_trend_statuses)))
+            .order_by(SCPublishTask.id.desc())):
+        m = t._mapping
+        status = str(m["status"] or "")
         if status == "published":
             field = "published"
-            moment = t.published_at or t.updated_at or t.created_at
-        elif status in TREND_FAILED_STATUSES:
-            field = "failed"
-            moment = t.updated_at or t.created_at
+            moment = m["published_at"] or m["updated_at"] or m["created_at"]
         else:
-            # 在途 / 已取消 / 已归档：既不是成功也不是失败，不进趋势
-            continue
+            field = "failed"
+            moment = m["updated_at"] or m["created_at"]
         if not moment:
             continue
         if period == "day":
