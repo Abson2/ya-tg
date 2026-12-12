@@ -6,6 +6,44 @@
 
 > 文档分工：`README.md` 只讲功能、部署与使用；逐版本的变更与修复细节统一写在这里，不写进 README。
 
+## v2.1.87 (2026-12-12)
+
+> 本版修**纯数字片名（《12 12 12》）英文名永远为空、B 库文件名留中文**的问题
+> （2026-12-12 线上排查：全库 787 部，仅此 1 部 `english_title` 双空）。
+
+### 一、线上根因（2026-12-12 容器内只读实测 + 代码）
+- 作品 `12 12 12 (2026) {tmdb-254630}`（mirror_media id=784）：`tmdb_id=None`、
+  `english_title=''`、`english_source=''`、`status=synced`；6 个集文件已同步到 B 库
+  （`target_file_id` 有值）但 `target_name=''`、`rename_status=''`——未改名。
+- TMDB 官方片名本身就是纯数字 `12 12 12`（[themoviedb.org/tv/254630](https://www.themoviedb.org/tv/254630)，
+  en-US name/original_name 均无拉丁字母）；`resources.original_title='12 12 12'`。
+- 三层翻译全落空：① `tmdb.english_title()` 要求 `re.search([A-Za-z])` → 纯数字返回空；
+  ② `sanitize_english_title('12 12 12')` 同样因不含字母返回空，resource 路径也用不上；
+  ③ `pinyin_title()` 首句 `if not _CN.search(text): return ''` —— 纯数字无中文直接空。
+  → `eng=''`，命中 `_resolve_english_title` 的 `if not eng: untranslated += 1; continue`，跳过改名。
+- 性质：不是误判，是「英文名必须含拉丁字母」清洗口径 + 「拼音兜底只认中文」在纯数字片名上留的空档。
+
+### 二、修法（`file_naming.py` + `mirror.py`）
+1. 新增零依赖 `digit_words_title()`：仅当片名**不含中文、不含字母、但含数字**时，
+   逐数字 token 转英文数词（`12 12 12` → `Twelve Twelve Twelve`，`2026` → `Two Thousand Twenty-Six`）。
+   支持 0–999,999,999,999（thousand/million/billion 分段），中文片名/含字母片名一律拒绝进入，
+   混进不可读符号则放弃不猜。
+2. `_resolve_english_title` 追加最后一层兜底：TMDB → AI → 拼音 → **数词**，
+   命中记 `english_source='digits'`；零网络、仅纯数字片名触发，其它作品零影响（缓存命中即返回）。
+
+### 三、验证
+- 新增 `tests/test_v2187_digit_title.py` 9 项：数词转换逐态、过 sanitize、中文/含字母/混合符号反证、
+  旧逻辑对纯数字必为空的对照、改名链路真实替换、端到端走 digits 分支、源码级接线锁。
+- 相关回归（英文名/改名/推送门禁）27 passed；全量 pytest **2714 passed, 14 warnings**
+  （v2.1.86 为 2705，本版 +9）；14 warnings 为既有 AsyncMock 警告，与本版无关。
+
+### 四、部署与自愈
+- 升级：`IMAGE_TAG=v2.1.87` 重建容器。回滚 `IMAGE_TAG=v2.1.86`。
+- **存量这一部需手动触发一次**：点「镜像同步 → 重新解析英文名并改名」（`force=true`），
+  清掉空的 `english_title` 缓存重跑，即可落到 `Twelve Twelve Twelve` 并把 B 库文件名改成英文。
+  不重新复制、不动 A 库。
+- 无需数据迁移；不影响其它 786 部作品（已有英文名走缓存）。
+
 ## v2.1.86 (2026-12-09)
 
 > 本版治**失效回池作品每 5 秒 revive→skip 空转死循环**（2026-12-09 线上事故：

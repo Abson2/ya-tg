@@ -50,6 +50,68 @@ def sanitize_english_title(title: str) -> str:
     return t[:120]
 
 
+# v2.1.87：纯数字片名（如《12 12 12》）转英文数词。TMDB en-US 片名本身就是纯数字、
+# sanitize_english_title 要求含拉丁字母、pinyin_title 只认中文——三层全落空，
+# english_title 永远为空、文件名留中文。这里做零网络兜底：逐数字 token 读成英文词。
+_ONES = (
+    "Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine",
+    "Ten", "Eleven", "Twelve", "Thirteen", "Fourteen", "Fifteen", "Sixteen",
+    "Seventeen", "Eighteen", "Nineteen",
+)
+_TENS = ("", "", "Twenty", "Thirty", "Forty", "Fifty", "Sixty", "Seventy", "Eighty", "Ninety")
+_SCALES = ((1_000_000_000, "Billion"), (1_000_000, "Million"), (1_000, "Thousand"), (1, ""))
+
+
+def _under_thousand(n: int) -> str:
+    parts: list[str] = []
+    if n >= 100:
+        parts.append(_ONES[n // 100] + " Hundred")
+        n %= 100
+    if n >= 20:
+        word = _TENS[n // 10]
+        if n % 10:
+            word += "-" + _ONES[n % 10]
+        parts.append(word)
+    elif n > 0:
+        parts.append(_ONES[n])
+    return " ".join(parts)
+
+
+def _number_to_words(n: int) -> str:
+    """整数 → 英文数词，0–999,999,999,999。按 thousand/million/billion 分段读。"""
+    if n < 0:
+        return "Minus " + _number_to_words(-n)
+    if n == 0:
+        return _ONES[0]
+    parts: list[str] = []
+    for size, name in _SCALES:
+        if n >= size:
+            parts.append(_under_thousand(n // size) + (" " + name if name else ""))
+            n %= size
+    return " ".join(p for p in parts if p)
+
+
+def digit_words_title(title: str) -> str:
+    """纯数字片名 → 英文数词（零网络兜底，v2.1.87）。
+
+    仅当片名**不含中文、不含拉丁字母、但含数字**时触发——把每个数字 token
+    逐个读成英文词（`12 12 12` → `Twelve Twelve Twelve`，`2026` → `Two Thousand Twenty Six`）。
+    中文片名交给 `pinyin_title`，含字母的已是英文名，绝不进入这里，避免误伤。
+    """
+    text = str(title or "").strip()
+    if not text or _CN.search(text) or re.search(r"[A-Za-z]", text) or not re.search(r"\d", text):
+        return ""
+    tokens = [t for t in re.split(r"[\s·*\-_.]+", text) if t]
+    words: list[str] = []
+    for tok in tokens:
+        if tok.isdigit():
+            words.append(_number_to_words(int(tok)))
+        else:
+            # 纯数字片名里若混进其它符号（如版权符），丢弃不猜。
+            return ""
+    return sanitize_english_title(" ".join(words))
+
+
 def pinyin_title(chinese: str) -> str:
     """v0.8.9：零网络兜底「直译」——中文剧名转拼音，保证永远有 ASCII 剧名。
 

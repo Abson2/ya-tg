@@ -69,8 +69,8 @@ from sqlalchemy.orm import Session
 
 from . import ai_assist, mirror_batch, runtime_config, tmdb
 from .db import SessionLocal
-from .file_naming import (english_file_name, pinyin_title, sanitize_english_title,
-                          with_conflict_suffix, work_core_title)
+from .file_naming import (digit_words_title, english_file_name, pinyin_title,
+                          sanitize_english_title, with_conflict_suffix, work_core_title)
 from .guangya import (GuangYaWebFiles, TRANSIENT_FAULT_MARK, WebFileError,
                       is_auth_expired_guangya, is_transient_guangya_fault)
 from .models import (MirrorDir, MirrorDirScan, MirrorFile, MirrorMedia, MirrorRule,
@@ -4105,6 +4105,15 @@ async def _resolve_english_title(db: Session, media: MirrorMedia, *,
         v = pinyin_title(core)
         if v:
             eng, source = v, "pinyin"
+
+    # 5) v2.1.87 纯数字片名兜底：TMDB en-US 官方名就是纯数字（如《12 12 12》）、
+    #    sanitize 要求含拉丁字母、拼音兜底只认中文——三层全落空，english_title 一直为空、
+    #    B 库文件名留中文。逐数字 token 读成英文词（12 12 12 → Twelve Twelve Twelve），
+    #    零网络，仅纯数字片名触发，中文/含字母片名不受影响。
+    if not eng:
+        v = digit_words_title(core)
+        if v:
+            eng, source = v, "digits"
 
     await _persist_english_title_async(db, media_id, eng, source)
     return eng, source
