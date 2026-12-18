@@ -129,6 +129,12 @@ DEFAULTS: dict[str, tuple[str, str]] = {
     # 兼容保留：旧版本写入的 v2 开关键。读取时以 share_center_enabled 为准，
     # 此键仅作回退兜底，新代码不再单独使用它做分支判断。
     "share_center_v2_enabled": ("share_center_v2_enabled", "true"),
+    # v2.1.89（用户口径 2026-12-19）：「分享中心每 5 秒一轮」是 main.py 里的**硬编码**，
+    # 真机单轮耗时远超 5 秒（含网盘建链/提交，整轮上限 180 秒），于是 APScheduler 每 5 秒
+    # 报一次 `skipped: maximum number of running instances reached` 并持续烧满 1 核。
+    # 改为可配置（秒），默认 60 秒——够慢到不空转、够快到入队→建链→提交的延迟仍是分钟级。
+    # 下限 10 秒（<10 秒必重演「一轮没跑完下一轮又到」）；保存后热更新，无需重启容器。
+    "share_center_interval_seconds": ("share_center_interval_seconds", "60"),
     # AI 调度建议默认只进审核队列；显式打开后才允许自动应用，且永远不直接推送。
     "sc_ai_auto_apply": ("sc_ai_auto_apply", "false"),
     # v2.0.5：分享中心「基础规则」——上新即时推送。更新检测频率合并窗口（分钟）、

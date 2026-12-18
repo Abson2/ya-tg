@@ -222,33 +222,39 @@ def test_legacy_push_not_created_releases(env):
     这是线上「资源库有影视，推送任务一个都没有」的直接成因：`share_status`
     停在 not_created，旧队列判据却把这条历史 `push_sent` 当成「推送仍生效」，
     名额被永久占死，作品永远排不进队列。
+
+    v2.1.89 口径统一：该组合（旧队列行仍 `sent` + 无任何 v2 失效证据）在 dispatch
+    侧按「已 sent = 永不重发」永远 skip（v2.1.86 泰迪熊2红线），plan 侧不能再判
+    「名额空闲 → 建任务」，否则每轮建一条、每轮 skip 一条，永不收敛（19.1 万条
+    skipped 的残余来源）。现在 plan 也判占用（`_legacy_sent_blocked_pairs`）。
+    重推入口：手动强推（端点先重置旧队列行）或 v2 侧留下失效证据。
     """
     S, _ = env
     with S() as db:
         res, ch = _one(db)
         _legacy(db, res, ch, share_status="not_created", share_url="")
         action, _ = _plan(db, res, ch)
-        assert action == "create", "分享已不存在，名额必须回收"
+        assert action == "skip", "旧队列仍 sent 且无 v2 失效证据 → dispatch 必 skip，plan 不再空转"
 
 
 def test_legacy_push_failed_share_releases(env):
-    """建链失败（share_status=failed）同样意味着没有可用分享，不得占名额。"""
+    """建链失败（share_status=failed）同样没有 v2 失效证据 → plan 不再空转建任务。"""
     S, _ = env
     with S() as db:
         res, ch = _one(db)
         _legacy(db, res, ch, share_status="failed", share_url="")
         action, _ = _plan(db, res, ch)
-        assert action == "create"
+        assert action == "skip"
 
 
 def test_legacy_push_active_but_empty_link_releases(env):
-    """状态是 active 但链接为空 → 仍视为无效（判据看的是链接在不在）。"""
+    """状态是 active 但链接为空 → 仍无 v2 失效证据 → plan 不再空转建任务。"""
     S, _ = env
     with S() as db:
         res, ch = _one(db)
         _legacy(db, res, ch, share_status="active", share_url="")
         action, _ = _plan(db, res, ch)
-        assert action == "create"
+        assert action == "skip"
 
 
 def test_legacy_push_archived_queue_row_releases(env):
@@ -262,13 +268,38 @@ def test_legacy_push_archived_queue_row_releases(env):
 
 
 def test_legacy_push_share_cancelled_releases(env):
-    """资源分享已被取消（旧链「取消分享」）→ 历史推送作废。"""
+    """资源分享已被取消（旧链「取消分享」）→ 无 v2 失效证据 → plan 不再空转。"""
     S, _ = env
     with S() as db:
         res, ch = _one(db)
         _legacy(db, res, ch, share_status="cancelled")
         action, _ = _plan(db, res, ch)
-        assert action == "create"
+        assert action == "skip"
+
+
+def test_legacy_push_with_v2_void_evidence_releases(env):
+    """v2.1.89：只要 v2 侧留下「用户作废」证据（取消/清理/无效），名额照旧回收可重排。
+
+    这是上面四条被 skip 的真正解药 —— 取消/清理动作由 v2 做（写入
+    `SCPublishTask.status ∈ {cancelled, cleaned, invalid}`），dispatch 据此放行重推，
+    plan 据此复活旧清单项，两侧同源。
+    """
+    S, _ = env
+    with S() as db:
+        res, ch = _one(db)
+        _legacy(db, res, ch, share_status="not_created", share_url="")
+        from app.models import SCPublishTask, SCPushListItem
+        wk = _wkey(db, res)
+        it = SCPushListItem(list_id=1, work_key=wk, chat_id=str(ch.chat_id),
+                            dedup_key=f"{wk}:{ch.id}:first", source_kind="first",
+                            status="cleaned")
+        db.add(it)
+        db.flush()
+        db.add(SCPublishTask(list_item_id=it.id, work_key=wk, kind="first",
+                             status="cleaned", link_state="cleaned", share_url=""))
+        db.commit()
+        action, _reuse = _plan(db, res, ch)
+        assert action == "revive"
 
 
 def test_legacy_audit_without_attribution_is_ignored(env):

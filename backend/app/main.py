@@ -917,6 +917,36 @@ def _queue_trigger(db: Session):
     return "interval", {"seconds": seconds}
 
 
+# v2.1.89（用户口径 2026-12-19）：「分享中心每 5 秒一轮」原来是 lifespan 里的**硬编码**。
+# 真机单轮耗时常远超 5 秒（建分享/提交是联网操作，整轮硬上限 180 秒），于是每 5 秒就被
+# APScheduler 打一次 `skipped: maximum number of running instances reached`，并持续把
+# 容器烧到 1 核满。改为可配置秒数 + 保存热更新，默认 60 秒（够不空转，也够及时）。
+SHARE_CENTER_DEFAULT_INTERVAL_SECONDS = 60
+# 下限 10 秒：再快必然重演「一轮没跑完下一轮又到」，等于把病根留回来。
+SHARE_CENTER_MIN_INTERVAL_SECONDS = 10
+SHARE_CENTER_MAX_INTERVAL_SECONDS = 86400
+
+
+def _share_center_trigger(db: Session):
+    """按配置生成分享中心调度触发器（interval 秒）。非法值回落默认 60 秒。"""
+    try:
+        seconds = int(runtime_config.get(db, "share_center_interval_seconds")
+                      or SHARE_CENTER_DEFAULT_INTERVAL_SECONDS)
+    except (TypeError, ValueError):
+        seconds = SHARE_CENTER_DEFAULT_INTERVAL_SECONDS
+    seconds = max(SHARE_CENTER_MIN_INTERVAL_SECONDS,
+                  min(seconds, SHARE_CENTER_MAX_INTERVAL_SECONDS))
+    return "interval", {"seconds": seconds}
+
+
+def _schedule_share_center_job(trigger=None) -> None:
+    """注册/热更新分享中心调度；保存配置后立即生效，无需重启容器（同 _schedule_queue_worker）。"""
+    if trigger is None:
+        trigger = ("interval", {"seconds": SHARE_CENTER_DEFAULT_INTERVAL_SECONDS})
+    scheduler.add_job(_job_share_center, trigger[0], **trigger[1], id="share_center",
+                      max_instances=1, coalesce=True, replace_existing=True)
+
+
 def _schedule_queue_worker(trigger) -> None:
     """注册/热更新队列 worker；保存调度配置后立即生效，无需重启容器。"""
     if isinstance(trigger, tuple):
@@ -1073,7 +1103,8 @@ def _run_share_center_v2_cycle_in_thread(limit: int = 20) -> dict:
 
     v2.1.67（内存）：本轮结束后按轮数节流调一次 `malloc_trim`（见 `mem_trim` 模块）。
     放在 finally —— 成功 / 超时 / 异常都会走到；trim 自身不抛异常、不改返回值。
-    5 秒周期 × 每 60 轮 ≈ 5 分钟一次，单次收益实测 -45.7 MiB，开销可忽略。
+    v2.1.89：周期改为可配（默认 60 秒），每 60 轮 ≈ 1 小时一次；单次收益实测 -45.7 MiB，
+    开销可忽略。
     """
     try:
         with SessionLocal() as db:
@@ -1261,6 +1292,8 @@ async def lifespan(app: FastAPI):
             task = db.scalar(select(ScanTask).limit(1))
         cron, root, enabled = task.cron, task.root_id, task.enabled
         queue_trigger = _queue_trigger(db)
+        # v2.1.89：分享中心周期从硬编码 5 秒改为读配置（默认 60 秒）。
+        share_center_trigger = _share_center_trigger(db)
         mr = db.scalar(select(MirrorRule).limit(1))
         mirror_minutes, mirror_enabled = ((mr.interval_minutes, mr.enabled)
                                           if mr else (60, False))
@@ -1312,9 +1345,10 @@ async def lifespan(app: FastAPI):
         except Exception as exc:
             logger.error("[scan] 启动注册定时扫描失败（定时扫描不会运行）：%s", exc)
     _schedule_queue_worker(queue_trigger)
-    # 四模块重构：分享中心调度（v1.1 默认开启，5s 一轮缩短入队→建分享→提交的延迟窗口）
-    scheduler.add_job(_job_share_center, "interval", seconds=5, id="share_center",
-                      max_instances=1, coalesce=True)
+    # 四模块重构：分享中心调度（v1.1 默认开启）
+    # v2.1.89：周期不再硬编码 5 秒 —— 读 runtime_config.share_center_interval_seconds
+    # （默认 60 秒，下限 10 秒），保存调度配置后由 `_schedule_share_center_job` 热更新。
+    _schedule_share_center_job(share_center_trigger)
     scheduler.add_job(_job_token_refresh, "interval", seconds=60, id="token_refresh",
                       max_instances=1, coalesce=True)
     scheduler.add_job(_job_bot_poll, "interval", seconds=10, id="bot_poll",
@@ -1392,7 +1426,7 @@ async def lifespan(app: FastAPI):
         logger.warning("[bot] 退出时轮询状态落库失败（不影响停止）：%s", exc)
 
 
-app = FastAPI(title="Ya-TG", version="2.1.88", lifespan=lifespan)
+app = FastAPI(title="Ya-TG", version="2.1.89", lifespan=lifespan)
 ADMIN = [Depends(check_admin)]
 # 分享中心 v2：所有端点走后台会话鉴权；前端只做管理入口。
 app.include_router(share_center_v2.router, prefix="/api/sc", dependencies=ADMIN)
@@ -1403,7 +1437,7 @@ app.include_router(tg_stats_api.router, prefix="/api/sc", dependencies=ADMIN)
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "timezone": "Asia/Shanghai", "version": "2.1.88", "app": "Ya-TG"}
+    return {"ok": True, "timezone": "Asia/Shanghai", "version": "2.1.89", "app": "Ya-TG"}
 
 
 @app.exception_handler(PoolTimeoutError)
@@ -7516,6 +7550,8 @@ class QueueScheduleInput(BaseModel):
     interval_seconds: int = 30
     cron: str = ""
     send_delay: int = 2   # v0.6.5：每条消息之间的节流秒数，避免 TG 风控
+    # v2.1.89：分享中心调度周期（秒）。None = 本次不改（兼容旧调用方/旧前端）。
+    sc_interval_seconds: int | None = None
 
 
 class TranslateSearchInput(BaseModel):
@@ -7930,7 +7966,7 @@ def reward_config_save(p: RewardConfigInput, db: Session = Depends(get_db)):
 
 @app.get("/api/queue/schedule", dependencies=ADMIN)
 def queue_schedule_get(db: Session = Depends(get_db)):
-    """v0.6.4：读取队列推送调度配置。"""
+    """v0.6.4：读取队列推送调度配置。v2.1.89 起一并返回分享中心调度周期。"""
     try:
         seconds = int(runtime_config.get(db, "queue_interval_seconds") or 30)
     except ValueError:
@@ -7942,7 +7978,11 @@ def queue_schedule_get(db: Session = Depends(get_db)):
     return {"interval_seconds": max(5, seconds),
             "cron": runtime_config.get(db, "queue_cron") or "",
             "send_delay": max(0, min(delay, 60)),
-            "default_interval": 30}
+            "default_interval": 30,
+            # v2.1.89：分享中心轮询周期（秒），默认 60，下限 10
+            "sc_interval_seconds": _share_center_trigger(db)[1]["seconds"],
+            "sc_default_interval": SHARE_CENTER_DEFAULT_INTERVAL_SECONDS,
+            "sc_min_interval": SHARE_CENTER_MIN_INTERVAL_SECONDS}
 
 
 @app.post("/api/queue/schedule", dependencies=ADMIN)
@@ -7956,15 +7996,28 @@ def queue_schedule_save(p: QueueScheduleInput, db: Session = Depends(get_db)):
             raise HTTPException(400, f"Cron 表达式无效：{e}。示例 */1 * * * * 表示每分钟推送一次")
     seconds = max(5, min(int(p.interval_seconds or 30), 86400))
     delay = max(0, min(int(p.send_delay or 0), 60))
-    runtime_config.set_many(db, {"queue_interval_seconds": str(seconds), "queue_cron": cron,
-                                 "telegram_send_delay": str(delay)})
+    values = {"queue_interval_seconds": str(seconds), "queue_cron": cron,
+              "telegram_send_delay": str(delay)}
+    # v2.1.89：分享中心调度周期。None = 不改（旧前端/旧调用方兼容），给了就越界夹逼。
+    sc_seconds = p.sc_interval_seconds
+    if sc_seconds is not None:
+        sc_seconds = max(SHARE_CENTER_MIN_INTERVAL_SECONDS,
+                         min(int(sc_seconds), SHARE_CENTER_MAX_INTERVAL_SECONDS))
+        values["share_center_interval_seconds"] = str(sc_seconds)
+    runtime_config.set_many(db, values)
     add_audit(db, "queue_schedule_saved", target_type="config",
-              detail=json_dumps({"interval_seconds": seconds, "cron": cron, "send_delay": delay}))
+              detail=json_dumps({"interval_seconds": seconds, "cron": cron,
+                                 "send_delay": delay,
+                                 "sc_interval_seconds": sc_seconds}))
     db.commit()
     trigger = _queue_trigger(db)
     _schedule_queue_worker(trigger)
+    if sc_seconds is not None:
+        # 立即热更新分享中心任务周期，无需重启容器。
+        _schedule_share_center_job(_share_center_trigger(db))
     return {"ok": True, "interval_seconds": seconds, "cron": cron, "send_delay": delay,
-            "mode": "cron" if cron else "interval"}
+            "mode": "cron" if cron else "interval",
+            "sc_interval_seconds": _share_center_trigger(db)[1]["seconds"]}
 
 
 @app.post("/api/tmdb/translate-search", dependencies=ADMIN)

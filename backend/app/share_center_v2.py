@@ -1196,6 +1196,18 @@ def _work_has_invalid_share_evidence(db: Session, work_key: str, *,
 
     `exclude_task_id` 用于 submit 阶段：当前任务此刻已写好新链接，排除它自己才不会
     把「本次刚建的链接」当成有效链接、误以为没有失效证据而 skip（那会漏推）。
+
+    v2.1.89：证据范围补上**用户主动作废**的三态（`VOID_TASK_STATUSES` =
+    cancelled / cleaned / invalid）。此前只认「published 且链接失效」，于是：
+      · 用户点「取消推送任务」→ status=cancelled（link_state 未必被改）；
+      · 用户点「清理任务」→ status=cleaned（link_state 原样保留）；
+      · 建链失败判无效推送 → status=invalid。
+    三种都是 v2 明确作废过这次推送，但旧判据一律不认 → dispatch 永远 skip，
+    而 plan 侧 `_SlotIndex` 早把这些任务当「无一生效」释放了名额 → 每轮 revive 建
+    任务、每轮被 skip，同样是永不收敛的 skipped 空转。
+    加回三态后与 `_SlotIndex` 的四态判定同源（取消/清理 = 名额已释放 = 可重排）。
+    仍保留红线：**没有任何 v2 任务**的老库作品（只有旧系统 sent 行）不算证据，
+    照旧 skip（泰迪熊2双推红线），并在 plan 侧由 `_legacy_sent_blocked_pairs` 拦截。
     """
     wk = str(work_key or "").strip()
     if not wk:
@@ -1207,8 +1219,13 @@ def _work_has_invalid_share_evidence(db: Session, work_key: str, *,
             return False
         stmt = select(SCPublishTask.id).where(
             SCPublishTask.work_key == wk,
-            SCPublishTask.status == "published",
-            SCPublishTask.link_state.in_(INVALID_LINK_STATES),
+            or_(
+                # v2.1.89：用户/系统已明确作废这次推送（取消 / 清理 / 无效）
+                SCPublishTask.status.in_(VOID_TASK_STATUSES),
+                # 原口径：已发布但链接被判定失效（实测失效 / 清理 / 删库事件）
+                and_(SCPublishTask.status == "published",
+                     SCPublishTask.link_state.in_(INVALID_LINK_STATES)),
+            ),
         )
         if exclude_task_id:
             stmt = stmt.where(SCPublishTask.id != int(exclude_task_id))
@@ -3441,6 +3458,81 @@ def _valid_legacy_push_pairs(db: Session) -> set[tuple[str, str]]:
     return out
 
 
+def _legacy_sent_blocked_pairs(db: Session) -> set[tuple[str, str]]:
+    """v2.1.89 死循环治本（v2.1.86 之后的残余洞）：旧队列已 `sent`、但 dispatch
+    会按「已 sent = 永不重发」**永远 skip** 的 `(work_key, chat_id)`。
+
+    病根是两侧判据不同源：
+      · plan 侧 `_SlotIndex` 的 `legacy_pairs`（= `_valid_legacy_push_pairs`）看的是
+        `AuditLog(push_sent)` + **`Resource.share_status == active` 且有 share_url**；
+      · dispatch 侧（`dispatch_ready_tasks`）只看 `QueueItem.status == 'sent'`，
+        且**没有 v2 失效证据**（`_work_has_invalid_share_evidence` 为 False）就 skip。
+    两者不一致的每一种情形，都会变成「plan 判名额空闲 → 建新任务 → dispatch 判
+    已发过 → 标 skipped」的无限空转：skipped 不进 `ACTIVE_TASK_STATUS`、不占名额，
+    下一轮 `_SlotIndex` 又判 SLOT_INVALID/NONE → 再建 → 再 skipped。
+    典型真机场景：资源分享被取消/重建（`share_status` 不再是 active、share_url 为空）
+    或 B 库清空重整后，旧队列行仍是 sent 而 v2 侧没有任何失效证据 → 每轮一条 skipped，
+    5 秒一轮时一天就是 1.7 万条，拖垮首屏与 CPU。
+
+    本函数把「dispatch 一定会 skip 的那些 (work_key, chat_id)」批量算出来，交 `_SlotIndex`
+    判为**名额仍被占用（SLOT_VALID）**——plan 不再为注定被 skip 的组合建任务，空转归零。
+    口径与 dispatch **逐条同源**（不另立标准）：
+      1. 旧队列行 `status == 'sent'`（默认视图：不含已归档，与 dispatch 的 `select(QueueItem)` 一致）；
+      2. 该作品**没有 v2 失效证据**：即「有 `published` 且 `link_state ∈ INVALID_LINK_STATES`
+         的任务」并且「不存在仍有效的链接（share_url 非空且 link_state 不在失效态）」。
+         —— 有失效证据的组合会走 v2.1.80 的失效回池重推，不在这里拦。
+    """
+    rows = db.execute(
+        select(QueueItem.resource_id, QueueItem.channel_id)
+        .where(QueueItem.status == "sent",
+               # 显式排除归档行（不依赖会话级归档过滤器，测试库/独立会话同样成立），
+               # 与 dispatch 的 `select(QueueItem)` 默认视图一致。
+               or_(QueueItem.clean_state.is_(None), QueueItem.clean_state != "cleaned"))
+    ).all()
+    if not rows:
+        return set()
+    res_ids = {int(r) for r, _ in rows}
+    ch_ids = {int(c) for _, c in rows}
+    res_map = {r.id: r for r in db.scalars(
+        select(Resource).where(Resource.id.in_(res_ids))).all()}
+    ch_map = {c.id: c for c in db.scalars(
+        select(Channel).where(Channel.id.in_(ch_ids))).all()}
+    pairs: set[tuple[str, str]] = set()
+    for rid, cid in rows:
+        res, ch = res_map.get(int(rid)), ch_map.get(int(cid))
+        if res is None or ch is None:
+            continue
+        pairs.add((utils.work_group_key(res), str(ch.chat_id or "")))
+    if not pairs:
+        return set()
+    wks = {wk for wk, _ in pairs}
+    # 有失效证据的作品：与 `_work_has_invalid_share_evidence` 同源（v2.1.89 起含
+    # 用户作废三态 cancelled/cleaned/invalid + published 且链接失效）
+    ev_works = {str(k) for k in db.scalars(
+        select(SCPublishTask.work_key).where(
+            SCPublishTask.work_key.in_(wks),
+            or_(
+                SCPublishTask.status.in_(VOID_TASK_STATUSES),
+                and_(SCPublishTask.status == "published",
+                     SCPublishTask.link_state.in_(INVALID_LINK_STATES)),
+            ),
+        )).all()}
+    if not ev_works:
+        return pairs
+    # 失效证据里混着「仍有效链接」的作品不算证据（`_existing_work_share_url` 同口径：
+    # share_url 非空且 link_state 不在失效态，不限任务状态）。
+    has_valid_link = {str(k) for k in db.scalars(
+        select(SCPublishTask.work_key).where(
+            SCPublishTask.work_key.in_(list(ev_works)),
+            SCPublishTask.share_url.isnot(None),
+            SCPublishTask.share_url != "",
+            or_(SCPublishTask.link_state.is_(None),
+                SCPublishTask.link_state.notin_(INVALID_LINK_STATES)),
+        )).all()}
+    revivable = ev_works - has_valid_link
+    return {(wk, chat) for (wk, chat) in pairs if wk not in revivable}
+
+
 def _is_future(now: datetime, value: datetime | None) -> bool:
     """`value` 是否晚于 `now`（容忍 SQLite 取出的 naive datetime）。
 
@@ -3474,12 +3566,19 @@ class _SlotIndex:
     """
 
     def __init__(self, db: Session, *, live_keys: set[str] | None = None,
-                 legacy_pairs: set[tuple[str, str]] | None = None) -> None:
+                 legacy_pairs: set[tuple[str, str]] | None = None,
+                 blocked_pairs: set[tuple[str, str]] | None = None) -> None:
         self.live_keys = live_keys
         self._now = utcnow()
         self.legacy_pairs = (
             legacy_pairs if legacy_pairs is not None
             else _valid_legacy_push_pairs(db))
+        # v2.1.89：旧队列已 sent、dispatch 必 skip（无 v2 失效证据）的组合。
+        # 这些组合名额视同占用——否则 plan 每轮都为它建新任务、dispatch 每轮又标 skipped，
+        # 形成永不停机的空转（见 `_legacy_sent_blocked_pairs` 文档）。
+        self.blocked_pairs = (
+            blocked_pairs if blocked_pairs is not None
+            else _legacy_sent_blocked_pairs(db))
         # v2.1.86：join 层排除零贡献终态任务（skipped/cancelled/cleaned）。
         # 判定结论与全量加载完全一致（这些状态不参与四态里的任何一条），
         # 但避免死循环堆积的 8 万+ skipped 每 5 秒被全表实体化拖垮 CPU。
@@ -3530,6 +3629,10 @@ class _SlotIndex:
             return SLOT_VALID, None
         # ③ 旧推送队列里仍生效的记录同样占用名额。
         if key in self.legacy_pairs:
+            return SLOT_VALID, None
+        # ③a v2.1.89：旧队列已 sent、dispatch 必 skip（无 v2 失效证据）的组合也占用名额 ——
+        #     否则 plan 建一条、dispatch 标一条 skipped，5 秒一轮永不收敛。
+        if key in self.blocked_pairs:
             return SLOT_VALID, None
         # ③b 老库遗留：清单项自身带 published、但还没有对应任务行（v2.1 之前的写法）。
         #     按项状态判为有效，避免把「早已推过」的又推一遍。

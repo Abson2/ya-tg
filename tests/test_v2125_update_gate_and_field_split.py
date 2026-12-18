@@ -316,10 +316,19 @@ def _plan(db):
 
 
 def test_forecast_works_carry_own_category_and_instant_kind():
-    """排期 works 带作品自己的分类；「上新即时推送」是通道，标 kind=instant。"""
+    """排期 works 带作品自己的分类；「上新即时推送」是通道，标 kind=instant。
+
+    v2.1.89：`_work_with_update` 为了让追更用例成立，会造一条旧队列 `sent` 行。
+    但「旧队列 sent + 无 v2 失效证据」的组合 dispatch 必 skip（永不重发），
+    plan 侧 `_legacy_sent_blocked_pairs` 现在也判名额占用 —— 排期预测复刻同一
+    判据，所以它不该再出现在「接下来会推什么」里。本用例验证的是**分类字段**，
+    先把这条 sent 行去掉，让它成为真正可排期的待推作品。
+    """
     with SessionLocal() as db:
         _plan(db)
-        _res, wk, _ch, _q, _ev = _work_with_update(db, title="黑豹2", file_id="f-bp2")
+        _res, wk, _ch, q, _ev = _work_with_update(db, title="黑豹2", file_id="f-bp2")
+        db.execute(delete(QueueItem).where(QueueItem.id == q.id))
+        db.commit()
         out = sc2.forecast_schedule(db)
     items = [it for h in out["hours"] for it in h["items"]]
     works = [w for it in items for w in it.get("works", [])]

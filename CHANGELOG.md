@@ -6,6 +6,69 @@
 
 > 文档分工：`README.md` 只讲功能、部署与使用；逐版本的变更与修复细节统一写在这里，不写进 README。
 
+## v2.1.89 (2026-12-19)
+
+> 本版治**分享中心调度每 5 秒一轮烧满 1 核 + skipped 任务持续产生**（2026-12-19
+> 线上真机：`skipped: maximum number of running instances reached` 刷屏、CPU 100%）。
+> 之前是在容器里手工把周期改成 60 秒并删了 19.1 万条 skipped —— 改的是容器可写层，
+> 重建即丢，本版把根治落回源码并随镜像发布。
+
+### 一、根因（线上实测 2026-12-19）
+1. **周期硬编码 5 秒**：`main.py` lifespan 里
+   `scheduler.add_job(_job_share_center, "interval", seconds=5, ...)`。而分享中心单轮
+   含建分享/提交等联网操作，耗时远超 5 秒（整轮硬上限 180 秒）→ 每 5 秒被 APScheduler
+   判一次「上一轮还在跑，本轮跳过」并空烧 CPU。容器内改 60 秒后日志立刻干净、
+   CPU 回落到 2.8%–30.9%。
+2. **skipped 的残余产生源（19.1 万条的凑数机制）**：plan 侧 `_SlotIndex` 与 dispatch
+   侧「已 sent = 永不重发」判据不同源：
+   - plan 判「旧队列 sent 但分享已失效 / 有作废记录」→ 名额空闲 → revive 建新任务；
+   - dispatch 判「旧队列 sent 且无 v2 失效证据」→ skip（v2.1.6 泰迪熊2防双推红线）；
+   - skipped 不占名额、不进 `ACTIVE_TASK_STATUS` → 下一轮 plan 又建一条 → 永不收敛，
+     每周期 1 条 skipped，5 秒一轮即一天 1.7 万条。
+   另外 v2.1.86 的「失效证据」只认 `published + 链接失效`，用户点「取消任务 / 清理任务 /
+   无效推送」产生的 `cancelled / cleaned / invalid` 一律不认 —— 取消和清理同样会空转。
+
+### 二、修法
+1. **周期可配 + 热更新**（默认 60 秒，下限 10 秒）：
+   - `runtime_config.DEFAULTS` 新增 `share_center_interval_seconds`（默认 `60`）；
+   - 新增 `_share_center_trigger(db)` / `_schedule_share_center_job(trigger)`（`replace_existing=True`，
+     同 `_schedule_queue_worker` 范式），lifespan 不再硬编码 `seconds=5`；
+   - `/api/queue/schedule` GET 增返回 `sc_interval_seconds` / 默认值与下限；
+     POST 增可选字段 `sc_interval_seconds`（不传=不改，兼容旧调用方），保存即热更新；
+   - 设置页「推送调度」卡片新增「分享中心每 N 秒」输入框（默认 60、最小 10）。
+2. **判据同源（skipped 空转闭环）**：
+   - `_legacy_sent_blocked_pairs(db)`：批量算出「旧队列 `status='sent'` 且无 v2 失效证据」
+     的 `(work_key, chat_id)`，`_SlotIndex` 判 `SLOT_VALID`（名额占用）—— plan 不再为
+     注定被 skip 的组合建任务；
+   - `_work_has_invalid_share_evidence` 把用户主动作废三态 `VOID_TASK_STATUSES`
+     （`cancelled` / `cleaned` / `invalid`）纳入证据：取消任务 / 清理任务后 dispatch
+     放行重推（与 `_SlotIndex` 四态判定同源），不再 plan 放、dispatch 拦。
+   - 红线不变：**没有任何 v2 任务**的老库作品（只有旧系统 sent 行）不算失效证据，
+     照旧不自动重推（泰迪熊2双推红线）；需要时走手动推送（端点会先重置旧队列行）。
+
+### 三、口径变化（如实说明）
+- 旧链（只有 `push_queue sent`、无任何 v2 任务）的作品，在分享标记已失效时此前每 5 秒
+  建一条任务再被 skip（实际从未重推）；现在 plan 直接判名额占用，**实际推送行为不变，
+  只是不再空转**。`tests/test_v2116_queue_reset.py` 对应 4 条用例按统一口径更新
+  （新增一条 v2 作废证据后照样可 revive 的正向用例）；`tests/test_v2125` 排期预测用例
+  去掉构造用的 sent 行（该组合不再是可排期候选）。
+- 有 v2 作废记录的作品（取消/清理/无效推送）恢复「可重排」的真实生效路径。
+
+### 四、验证
+- 新增 `tests/test_v2189_share_center_interval_and_skip_loop.py` 15 项：默认 60 / 读数 /
+  下限夹逼 / 非法回落 / 源码无硬编码 / 热更新同 job_id / 保存生效 / 不传不改 / 前端字段；
+  blocked_pairs 四态、`_SlotIndex` 拦截 revive 空转、反证关掉即退回 `SLOT_INVALID`→revive、
+  有失效证据仍可 revive。
+- 相关回归 120 passed；全量 pytest **2735 passed, 14 warnings**（v2.1.88 为 2719，
+  本版 +16；14 warnings 为既有 AsyncMock 警告）。
+- 前端 `npm run build` 通过。
+
+### 五、部署与回滚
+- 升级：`IMAGE_TAG=v2.1.89` 重建容器。回滚 `IMAGE_TAG=v2.1.88`。
+- 升级后验证：容器日志不再出现 `maximum number of running instances reached`、
+  `share_center` 单轮耗时 < 60 秒；「分享中心任务」不再按周期新增 skipped；CPU 回落。
+- 已堆积的 skipped 历史行不随本版自动清（只归档不物理删的口径不变，需要时用「批量清理」）。
+
 ## v2.1.88 (2026-12-12)
 
 > 本版治**刷新/进页面要很久才出数据**（2026-12-12 线上首屏实测）。前端首屏逻辑

@@ -1,4 +1,4 @@
-"""v2.1.88 第二处：分享中心总览趋势聚合首屏加速。
+"""v2.1.89 第二处：分享中心总览趋势聚合首屏加速。
 
 真机 2026-12-12：api_overview 独占 3649ms，其中 _aggregate_trend 2649ms。
 根因：`select(SCPublishTask)` 全表实体化 10.8 万行（其中 106240 行 skipped），

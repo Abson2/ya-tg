@@ -458,7 +458,8 @@ const tgExtraSaving = ref(false), rewardCfg = ref({ code: '' }), rewardSaving = 
 // v0.6.1：链路自检、Telegram 反代地址、批量重识别/立即推送状态
 const diagnostics = ref({ blockers: [] }), telegramBase = ref(''), telegramSaving = ref(false)
 // v0.6.4：队列推送调度（间隔秒 / Cron 二选一）
-const queueSchedule = ref({ interval_seconds: 30, cron: '', send_delay: 2 }), scheduleSaving = ref(false)
+// v2.1.89：新增分享中心轮询周期 sc_interval_seconds（后端默认 60、下限 10）
+const queueSchedule = ref({ interval_seconds: 30, cron: '', send_delay: 2, sc_interval_seconds: 60 }), scheduleSaving = ref(false)
 const reidentifying = ref(false), publishing = ref(0), runningQueue = ref(false)
 const matchTried = ref([]), matchTranslated = ref([])
 // v0.8.0：扫描间隔按钮、A/B 镜像、扫描批次、用户互动
@@ -2648,9 +2649,11 @@ async function saveQueueSchedule() {
   try {
     const d = await api('/queue/schedule', { method: 'POST', body: JSON.stringify({
       interval_seconds: queueSchedule.value.interval_seconds, cron: queueSchedule.value.cron || '',
-      send_delay: queueSchedule.value.send_delay ?? 2 }) })
+      send_delay: queueSchedule.value.send_delay ?? 2,
+      sc_interval_seconds: queueSchedule.value.sc_interval_seconds ?? 60 }) })
     queueSchedule.value = d
-    ElMessage.success(d.cron ? `Cron 已生效：${d.cron}` : `推送间隔已生效：每 ${d.interval_seconds} 秒`)
+    ElMessage.success(d.cron ? `Cron 已生效：${d.cron}`
+      : `已生效：推送检查每 ${d.interval_seconds} 秒 · 分享中心每 ${d.sc_interval_seconds} 秒`)
   } catch (e) { ElMessage.error(e.message) }
   finally { scheduleSaving.value = false }
 }
@@ -4037,7 +4040,7 @@ onUnmounted(() => { clearInterval(clockTimer); clearInterval(webqrTimer); clearT
       <div class="sidebar-foot">
         <div class="foot-status"><span class="dot" :class="overview.auth === 'ok' ? 'on' : 'off'"></span>{{ overview.auth === 'ok' ? '光鸭已授权' : '光鸭未授权' }}</div>
         <div class="foot-version">
-          <span>v2.1.88 · Asia/Shanghai</span>
+          <span>v2.1.89 · Asia/Shanghai</span>
           <a class="foot-gh" href="https://github.com/Abson2/ya-tg" target="_blank" rel="noopener noreferrer" title="在 GitHub 查看 Ya-TG 开源项目">GitHub</a>
         </div>
       </div>
@@ -4894,8 +4897,8 @@ onUnmounted(() => { clearInterval(clockTimer); clearInterval(webqrTimer); clearT
           <!-- 推送调度 + 链路自检 -->
           <div class="bot-card" style="margin-bottom:14px">
             <div class="bot-card-head"><span class="bot-ico">📤</span><h3>推送调度 · 间隔时间</h3><el-button size="small" type="primary" :loading="runningQueue" @click="runQueue">立即推送队列</el-button></div>
-            <div class="schedule-controls"><span class="schedule-label">检查队列</span><el-input-number v-model="queueSchedule.interval_seconds" :min="5" :max="86400" controls-position="right" style="width:110px"/><span class="schedule-label">秒 · 或 Cron</span><el-input v-model="queueSchedule.cron" placeholder="留空用间隔；如 */1 * * * * 每分钟" style="max-width:230px"/><span class="schedule-label">每条间隔</span><el-input-number v-model="queueSchedule.send_delay" :min="0" :max="60" controls-position="right" style="width:100px"/><span class="schedule-label">秒</span><el-button type="primary" :loading="scheduleSaving" @click="saveQueueSchedule">保存调度</el-button></div>
-            <p class="hint" style="margin:10px 0 0">「检查队列」= 多久扫一次待推队列（默认 30 秒）；「每条间隔」= 两条 TG 消息之间隔几秒（防风控，默认 2 秒）。Cron 非空时优先于检查间隔，保存即生效。</p>
+            <div class="schedule-controls"><span class="schedule-label">检查队列</span><el-input-number v-model="queueSchedule.interval_seconds" :min="5" :max="86400" controls-position="right" style="width:110px"/><span class="schedule-label">秒 · 或 Cron</span><el-input v-model="queueSchedule.cron" placeholder="留空用间隔；如 */1 * * * * 每分钟" style="max-width:230px"/><span class="schedule-label">每条间隔</span><el-input-number v-model="queueSchedule.send_delay" :min="0" :max="60" controls-position="right" style="width:100px"/><span class="schedule-label">秒 · 分享中心每</span><el-input-number v-model="queueSchedule.sc_interval_seconds" :min="10" :max="86400" controls-position="right" style="width:100px"/><span class="schedule-label">秒</span><el-button type="primary" :loading="scheduleSaving" @click="saveQueueSchedule">保存调度</el-button></div>
+            <p class="hint" style="margin:10px 0 0">「检查队列」= 多久扫一次待推队列（默认 30 秒）；「每条间隔」= 两条 TG 消息之间隔几秒（防风控，默认 2 秒）；「分享中心每 N 秒」= 分享中心一轮调度间隔（默认 60 秒，最小 10 秒）。Cron 非空时优先于检查间隔，保存即生效。</p>
             <div class="match-controls" style="margin-top:12px"><el-input v-model="telegramBase" placeholder="Telegram API 地址，默认 https://api.telegram.org（国内网络可填反代）"/><el-button :loading="telegramSaving" @click="saveTelegramBase">保存地址</el-button></div>
           </div>
 
